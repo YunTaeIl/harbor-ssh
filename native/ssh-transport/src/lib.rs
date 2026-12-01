@@ -1,12 +1,14 @@
 //! Interactive SSH terminal transport for saved Harbor profiles.
 
 mod download;
+mod drag;
 mod files;
 pub mod metrics;
 mod services;
 mod transfer;
 mod upload;
 
+pub use drag::{DragEntry, DragSource};
 pub use files::{RemoteEntry, RemoteList, TransferReport};
 pub use services::SessionServices;
 

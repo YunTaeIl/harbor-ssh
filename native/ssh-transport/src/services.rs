@@ -11,8 +11,8 @@ use russh_sftp::client::{RawSftpSession, SftpSession};
 use tokio::sync::{watch, Mutex, RwLock};
 
 use crate::{
-    await_ack, download, files, metrics::Metrics, upload, wait_cancel, Handler, RemoteList,
-    TransferReport, CLOSE_TIMEOUT, SETUP_TIMEOUT,
+    await_ack, download, drag, files, metrics::Metrics, upload, wait_cancel, DragSource, Handler,
+    RemoteList, TransferReport, CLOSE_TIMEOUT, SETUP_TIMEOUT,
 };
 
 /// File and monitoring channels on the terminal's existing authenticated SSH
@@ -96,6 +96,20 @@ impl SessionServices {
         }
     }
 
+    async fn raw_sftp(&self) -> Result<RawSftpSession, String> {
+        let mut cancel = self.0.cancel.subscribe();
+        let s = RawSftpSession::new(self.channel().await?.into_stream());
+        tokio::select! {
+            biased;
+            _ = wait_cancel(&mut cancel) => Err(CLOSED.into()),
+            result = s.init() => { result.map_err(|e| e.to_string())?; Ok(s) },
+        }
+    }
+
+    pub async fn drag_source(&self, src: &str) -> Result<DragSource, String> {
+        drag::describe(self.raw_sftp().await?, src, self.0.cancel.subscribe()).await
+    }
+
     pub async fn list(&self, dir: &str) -> Result<RemoteList, String> {
         let _active = self.0.active.read().await;
         let s = self.sftp().await?;
@@ -115,12 +129,7 @@ impl SessionServices {
     ) -> Result<TransferReport, String> {
         let _active = self.0.active.read().await;
         let mut cancel = self.0.cancel.subscribe();
-        let s = RawSftpSession::new(self.channel().await?.into_stream());
-        tokio::select! {
-            biased;
-            _ = wait_cancel(&mut cancel) => return Err(CLOSED.into()),
-            result = s.init() => { result.map_err(|e| e.to_string())?; },
-        }
+        let s = self.raw_sftp().await?;
         upload::upload(&s, src, destination, &progress, &mut cancel).await
     }
 
