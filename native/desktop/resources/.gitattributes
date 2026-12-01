@@ -1,0 +1,2 @@
+# Preserve the original whitespace in bundled third-party license texts.
+third-party-notices.txt text eol=lf -whitespace
