@@ -2,6 +2,7 @@
 
 const fs = require('node:fs/promises')
 const path = require('node:path')
+const native = require('./native-import')
 
 function decode(bytes) {
   if (bytes[0]===0xff && bytes[1]===0xfe) return new TextDecoder('utf-16le').decode(bytes)
@@ -13,7 +14,7 @@ function decode(bytes) {
   }
 }
 
-function parse(text, filename) {
+function parse(text, filename, raw) {
   const rows = []
   let skipped = 0
   function add(name, host, port, user, group, identityFile) {
@@ -29,6 +30,11 @@ function parse(text, filename) {
     const localKey=typeof identityFile==='string' && /^[a-z]:[\\/]/i.test(identityFile) && !/[\x00-\x1f]/.test(identityFile)
     const keyFile=localKey?path.win32.normalize(identityFile):''
     rows.push({name,host,port,user,group:parts,keyFile,needsKey:!!identityFile && !keyFile})
+  }
+  if (raw) {
+    skipped = raw.skipped
+    for (const r of raw.records) add(r[0],r[1],r[2],r[3],r[4],r[5])
+    return {source:'MobaXterm',rows,skipped}
   }
   const single=path.extname(filename).toLowerCase()==='.moba'
   if (single || /^\s*\[Bookmarks(?:_[^\]]+)?\]\s*$/im.test(text)) {
@@ -72,6 +78,10 @@ function parse(text, filename) {
   return {source:'WindTerm',rows,skipped}
 }
 
+function isMoba(text, filename) {
+  return path.extname(filename).toLowerCase()==='.moba' || /^\s*\[Bookmarks(?:_[^\]]+)?\]\s*$/im.test(text)
+}
+
 async function discover({home,documents,appData}) {
   const candidates=[path.join(documents,'MobaXterm','MobaXterm.ini'),path.join(appData,'MobaXterm','MobaXterm.ini'),
     path.join(home,'OneDrive','Documents','MobaXterm','MobaXterm.ini')]
@@ -90,7 +100,13 @@ async function discover({home,documents,appData}) {
 async function preview(file) {
   const info=await fs.stat(file)
   if (!info.isFile() || info.size>64*1024*1024) throw Error('64 MiB 이하의 세션 파일을 선택하세요.')
-  return {...parse(decode(await fs.readFile(file)),file),filename:path.basename(file)}
+  const text=decode(await fs.readFile(file))
+  if (!isMoba(text, file)) return {...parse(text,file),filename:path.basename(file)}
+  const single=path.extname(file).toLowerCase()==='.moba'
+  const stem=path.parse(file).name
+  const raw=await native.extract(text,single,stem)
+  if (!raw) return {...parse(text,file),filename:path.basename(file)}
+  return {...parse(text,file,raw),filename:path.basename(file)}
 }
 
 module.exports={discover,preview,parse}
