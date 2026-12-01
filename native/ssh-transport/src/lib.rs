@@ -1,5 +1,15 @@
 //! Interactive SSH terminal transport for saved Harbor profiles.
 
+mod download;
+mod files;
+pub mod metrics;
+mod services;
+mod transfer;
+mod upload;
+
+pub use files::{RemoteEntry, RemoteList, TransferReport};
+pub use services::SessionServices;
+
 use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -38,6 +48,7 @@ pub enum Input {
 pub struct Terminal {
     pub events: mpsc::Receiver<Event>,
     pub input: mpsc::Sender<Input>,
+    pub services: SessionServices,
     cancel: watch::Sender<bool>,
 }
 
@@ -151,6 +162,7 @@ impl client::Handler for Handler {
 struct Settings {
     cols: u32,
     rows: u32,
+    services: SessionServices,
 }
 
 struct Auth {
@@ -170,9 +182,12 @@ pub fn connect(
     let (ev_tx, ev_rx) = mpsc::channel::<Event>(QUEUE);
     let (in_tx, in_rx) = mpsc::channel::<Input>(QUEUE);
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let services = SessionServices::new(cancel_tx.clone());
+    let ended = cancel_tx.clone();
     let settings = Settings {
         cols: if cols == 0 { 80 } else { cols },
         rows: if rows == 0 { 24 } else { rows },
+        services: services.clone(),
     };
 
     let events = ev_tx.clone();
@@ -191,12 +206,14 @@ pub fn connect(
             Ok(()) => "disconnected".to_string(),
             Err(e) => e,
         };
+        ended.send_replace(true);
         let _ = events.send(Event::Closed(msg)).await;
     });
 
     Terminal {
         events: ev_rx,
         input: in_tx,
+        services,
         cancel: cancel_tx,
     }
 }
@@ -232,26 +249,28 @@ async fn drive(
         _ = wait_cancel(&mut cancel) => return Ok(()),
     };
 
-    let (mut session, channel, auth) = established;
+    let (session, channel, auth) = established;
     drop(auth);
+    let session = Arc::new(session);
+    settings.services.attach(&session);
 
     tokio::select! {
         biased;
-        _ = wait_cancel(&mut cancel) => { shutdown(&mut session).await; return Ok(()); }
+        _ = wait_cancel(&mut cancel) => { shutdown(&session).await; return Ok(()); }
         sent=events.send(Event::Ready) => { if sent.is_err() { return Ok(()); } }
     }
 
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        _ = wait_cancel(&mut cancel) => {
-            shutdown(&mut session).await;
-            Ok(())
-        }
+        _ = wait_cancel(&mut cancel) => Ok(()),
         r = pump(channel, &events, input) => r,
-    }
+    };
+    settings.services.end().await;
+    shutdown(&session).await;
+    result
 }
 
-async fn shutdown(session: &mut Handle<Handler>) {
+async fn shutdown(session: &Handle<Handler>) {
     let _ = tokio::time::timeout(
         CLOSE_TIMEOUT,
         session.disconnect(russh::Disconnect::ByApplication, "", ""),
