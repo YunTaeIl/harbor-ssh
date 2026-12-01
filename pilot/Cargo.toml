@@ -1,0 +1,14 @@
+[package]
+name = "harbor-byte-pilot"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "harbor_byte_pilot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "harbor-byte-pilot"
+path = "src/main.rs"
+
+[dependencies]
