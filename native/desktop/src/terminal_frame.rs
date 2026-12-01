@@ -76,7 +76,7 @@ pub(super) unsafe fn present(
     width: i32,
     height: i32,
     revision: u64,
-    render: impl FnOnce(HDC),
+    render: impl FnOnce(HDC, bool),
 ) -> bool {
     if dest.is_null() || width <= 0 || height <= 0 {
         return false;
@@ -107,7 +107,7 @@ pub(super) unsafe fn present(
     };
 
     if frame.rendered_revision != Some(revision) {
-        render(frame.mem_dc);
+        render(frame.mem_dc, frame.rendered_revision.is_none());
         frame.rendered_revision = Some(revision);
     }
 

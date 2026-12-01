@@ -8,7 +8,7 @@ use super::workspace_geometry::{restore_bounds, window_bounds};
 use super::workspace_model::{index_of, Layout, SavedTab, SavedWindow};
 use super::{activate_window, attach, desk, edit_desk, notify, open_window, render, HUB};
 
-pub unsafe fn save(owner: HWND, name: &str) -> Result<(), String> {
+pub unsafe fn save(owner: HWND, name: &str, description: &str) -> Result<String, String> {
     let (main, windows) = HUB.with(|hub| {
         let hub = hub.borrow();
         (hub.main, hub.windows.clone())
@@ -51,7 +51,7 @@ pub unsafe fn save(owner: HWND, name: &str) -> Result<(), String> {
         })
         .collect();
     crate::connection::store()?
-        .save_preset(name, &Value::Array(windows))
+        .save_preset_with_description(name, description, &Value::Array(windows))
         .map_err(|error| format!("프리셋을 저장할 수 없습니다. {error}"))
 }
 
@@ -149,7 +149,8 @@ pub unsafe fn restore(owner: HWND, preset_id: &str) -> Result<(), String> {
             {
                 panels.extend(saved_panels);
             }
-            desk.library_open = desk.tabs.is_empty();
+            desk.library_open = false;
+            desk.local_open = desk.tabs.is_empty();
         });
         render(hwnd, false, true);
         if saved.focused || focus_target.is_none() {

@@ -1,11 +1,11 @@
 use std::collections::{HashSet, VecDeque};
 
-use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::RawSftpSession;
-use russh_sftp::protocol::{File, FileAttributes, OpenFlags, SftpHandle, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle};
 use tokio::sync::{watch, Mutex};
 
 use crate::files::{remote_join, windows_name};
+use crate::transfer::{read_remote_dir, MAX_DRAG_ENTRIES};
 
 const MAX_READ: usize = 256 * 1024;
 const CHUNK: usize = 64 * 1024;
@@ -220,6 +220,7 @@ async fn list(s: &RawSftpSession, src: &str) -> Result<Listing, String> {
     let mut names = HashSet::new();
     let mut total = 0u64;
     let mut skipped = 0;
+    let mut remaining = MAX_DRAG_ENTRIES - 1;
     let mut stack = vec![(src.to_owned(), name.to_owned(), attrs)];
     while let Some((remote, relative, attrs)) = stack.pop() {
         if !attrs.is_dir() && !attrs.is_regular() {
@@ -235,11 +236,12 @@ async fn list(s: &RawSftpSession, src: &str) -> Result<Listing, String> {
             .checked_add(stat.size)
             .ok_or("전체 파일 크기가 너무 큽니다.")?;
         if stat.dir {
-            for child in read_dir(s, &remote).await?.into_iter().rev() {
+            for child in read_remote_dir(s, &remote, &mut remaining, true)
+                .await?
+                .into_iter()
+                .rev()
+            {
                 let name = child.filename;
-                if name == "." || name == ".." {
-                    continue;
-                }
                 windows_name(&name)?;
                 stack.push((
                     remote_join(&remote, &name),
@@ -273,29 +275,4 @@ fn validate_relative(relative: &str) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-async fn read_dir(s: &RawSftpSession, path: &str) -> Result<Vec<File>, String> {
-    let handle = s
-        .opendir(path)
-        .await
-        .map_err(|_| "원격 폴더를 열지 못했습니다.".to_string())?
-        .handle;
-    let result = read_dir_inner(s, &handle).await;
-    let closed = s.close(&handle).await;
-    let entries = result?;
-    closed.map_err(|e| e.to_string())?;
-    Ok(entries)
-}
-
-async fn read_dir_inner(s: &RawSftpSession, handle: &SftpHandle) -> Result<Vec<File>, String> {
-    let mut out = Vec::new();
-    loop {
-        match s.readdir(handle).await {
-            Ok(resp) => out.extend(resp.files),
-            Err(SftpError::Status(st)) if st.status_code == StatusCode::Eof => break,
-            Err(_) => return Err("원격 폴더를 읽지 못했습니다.".into()),
-        }
-    }
-    Ok(out)
 }

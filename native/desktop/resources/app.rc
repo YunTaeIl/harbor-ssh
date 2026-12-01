@@ -4,10 +4,11 @@ LANGUAGE 0x09, 0x01
 1 24 "app.manifest"
 201 RCDATA "LICENSE.txt"
 202 RCDATA "third-party-notices.txt"
+203 RCDATA "font-OFL.txt"
 
 1 VERSIONINFO
-FILEVERSION 1,5,1,0
-PRODUCTVERSION 1,5,1,0
+FILEVERSION 1,12,0,0
+PRODUCTVERSION 1,12,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0
 FILEOS 0x40004L
@@ -20,12 +21,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Harbor SSH"
             VALUE "FileDescription", "Harbor SSH native Rust client"
-            VALUE "FileVersion", "1.5.1.0"
+            VALUE "FileVersion", "1.12.0.0"
             VALUE "InternalName", "Harbor SSH"
             VALUE "LegalCopyright", "Copyright (c) 2026 YunTaeIl"
             VALUE "OriginalFilename", "Harbor-SSH-Rust-x64.exe"
             VALUE "ProductName", "Harbor SSH"
-            VALUE "ProductVersion", "1.5.1.0"
+            VALUE "ProductVersion", "1.12.0.0"
         END
     END
     BLOCK "VarFileInfo"

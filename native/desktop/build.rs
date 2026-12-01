@@ -19,6 +19,7 @@ fn main() {
             "third-party-notices.txt",
         ),
         ("../../app/icon.ico", "app.ico"),
+        ("../../app/fonts/OFL.txt", "font-OFL.txt"),
         ("../../LICENSE", "LICENSE.txt"),
     ] {
         let source = manifest.join(source);

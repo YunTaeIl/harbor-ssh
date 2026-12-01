@@ -133,6 +133,20 @@ impl HarborStore {
         })
     }
 
+    pub fn forget_host_key(&self, endpoint: &str, fingerprint: &str) -> io::Result<()> {
+        self.update(|data| {
+            if let Some(hosts) = data.get_mut("hosts").and_then(Value::as_object_mut) {
+                if let Some(current) = hosts.get(endpoint) {
+                    if current.as_str() != Some(fingerprint) {
+                        return Err(err("server key changed while editing"));
+                    }
+                    hosts.remove(endpoint);
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn save_folder(&self, id: Option<&str>, name: &str, parent: &str) -> io::Result<String> {
         let name = name.trim();
         if name.is_empty() || name.contains('/') || name.contains('\\') {
@@ -239,6 +253,11 @@ impl HarborStore {
     }
 
     pub fn move_profile(&self, id: &str, parent: &str) -> io::Result<()> {
+        self.move_profiles(&[id], parent)
+    }
+
+    pub fn move_profiles(&self, ids: &[impl AsRef<str>], parent: &str) -> io::Result<()> {
+        let ids: HashSet<_> = ids.iter().map(AsRef::as_ref).collect();
         self.update(|data| {
             as_obj(data);
             require_folder(data, parent)?;
@@ -246,13 +265,18 @@ impl HarborStore {
                 .get_mut("sessions")
                 .and_then(|v| v.as_array_mut())
                 .ok_or_else(|| err("session not found"))?;
-            let p = sessions
-                .iter_mut()
-                .find(|p| get_str(p, "id") == Some(id))
-                .ok_or_else(|| err("session not found"))?;
-            let o = p.as_object_mut().ok_or_else(|| err("malformed session"))?;
-            o.insert("folderId".into(), json!(parent));
-            Ok(())
+            let mut moved = 0;
+            for session in sessions.iter_mut() {
+                if get_str(session, "id").is_some_and(|id| ids.contains(id)) {
+                    as_obj(session).insert("folderId".into(), json!(parent));
+                    moved += 1;
+                }
+            }
+            if moved == ids.len() {
+                Ok(())
+            } else {
+                Err(err("session not found"))
+            }
         })
     }
 
@@ -295,10 +319,17 @@ impl HarborStore {
     }
 
     pub fn save_preset(&self, name: &str, windows: &Value) -> io::Result<()> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(err("preset name required"));
-        }
+        self.save_preset_with_description(name, "", windows)
+            .map(|_| ())
+    }
+
+    pub fn save_preset_with_description(
+        &self,
+        name: &str,
+        description: &str,
+        windows: &Value,
+    ) -> io::Result<String> {
+        let (name, description) = preset_metadata(name, description)?;
         let windows_arr = windows
             .as_array()
             .ok_or_else(|| err("windows must be an array"))?;
@@ -340,8 +371,31 @@ impl HarborStore {
             presets.push(json!({
                 "id": pid,
                 "name": name,
+                "description": description,
                 "windows": windows
             }));
+            Ok(pid)
+        })
+    }
+
+    pub fn edit_preset(&self, id: &str, name: &str, description: &str) -> io::Result<()> {
+        let (name, description) = preset_metadata(name, description)?;
+        self.update(|data| {
+            let presets = data
+                .get_mut("presets")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| err("프리셋을 찾을 수 없습니다."))?;
+            if presets.iter().any(|preset| {
+                get_str(preset, "id") != Some(id) && get_str(preset, "name") == Some(name)
+            }) {
+                return Err(err("같은 이름의 프리셋이 있습니다."));
+            }
+            let preset = presets
+                .iter_mut()
+                .find(|preset| get_str(preset, "id") == Some(id))
+                .ok_or_else(|| err("프리셋을 찾을 수 없습니다."))?;
+            preset["name"] = json!(name);
+            preset["description"] = json!(description);
             Ok(())
         })
     }
@@ -368,4 +422,18 @@ impl HarborStore {
             Ok(())
         })
     }
+}
+
+fn preset_metadata<'a>(name: &'a str, description: &'a str) -> io::Result<(&'a str, &'a str)> {
+    let (name, description) = (name.trim(), description.trim());
+    if name.is_empty() {
+        return Err(err("프리셋 이름을 입력하세요."));
+    }
+    if name.chars().any(char::is_control) || name.encode_utf16().count() > 256 {
+        return Err(err("프리셋 이름을 256자 이내의 한 줄로 입력하세요."));
+    }
+    if description.contains('\0') || description.encode_utf16().count() > 512 {
+        return Err(err("설명을 512자 이내로 입력하세요."));
+    }
+    Ok((name, description))
 }

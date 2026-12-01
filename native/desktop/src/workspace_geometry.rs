@@ -3,7 +3,7 @@ use windows_sys::Win32::Foundation::{HWND, RECT};
 use super::workspace_model::{Bounds, Mode};
 use super::{MIN_HEIGHT, MIN_WIDTH};
 
-pub const TOP_HEIGHT: i32 = 70;
+pub const TOP_HEIGHT: i32 = 86;
 pub const GUTTER: i32 = 5;
 
 pub fn window_bounds(hwnd: HWND) -> Option<Bounds> {
@@ -116,19 +116,31 @@ mod tests {
 
     #[test]
     fn row_major_slots_match_the_divider_hit_test() {
-        for (x, y, slot) in [(1, 71, 0), (502, 71, 1), (1, 437, 2), (502, 437, 3)] {
+        let divider = TOP_HEIGHT + (800 - TOP_HEIGHT - GUTTER) / 2;
+        for (x, y, slot) in [
+            (1, TOP_HEIGHT + 1, 0),
+            (502, TOP_HEIGHT + 1, 1),
+            (1, divider + GUTTER, 2),
+            (502, divider + GUTTER, 3),
+        ] {
             assert_eq!(hit_pane(1000, 800, Mode::Four, [50, 50], x, y), Some(slot));
         }
         assert_eq!(
-            hit_divider(1000, 800, Mode::Four, [50, 50], 497, 432),
+            hit_divider(1000, 800, Mode::Four, [50, 50], 497, divider),
             [true, true]
         );
-        assert_eq!(hit_pane(1000, 800, Mode::Four, [50, 50], 497, 432), None);
         assert_eq!(
-            hit_divider(1000, 800, Mode::One, [50, 50], 497, 432),
+            hit_pane(1000, 800, Mode::Four, [50, 50], 497, divider),
+            None
+        );
+        assert_eq!(
+            hit_divider(1000, 800, Mode::One, [50, 50], 497, divider),
             [false, false]
         );
-        assert_eq!(hit_pane(1000, 800, Mode::One, [50, 50], 497, 432), Some(0));
+        assert_eq!(
+            hit_pane(1000, 800, Mode::One, [50, 50], 497, divider),
+            Some(0)
+        );
     }
 
     #[test]

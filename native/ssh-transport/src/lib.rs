@@ -3,26 +3,30 @@
 mod download;
 mod drag;
 mod files;
+mod forward;
 pub mod metrics;
 mod services;
+mod ssh_exec;
 mod transfer;
 mod upload;
 
+pub use download::{DownloadTarget, DOWNLOAD_COLLISION};
 pub use drag::{DragEntry, DragSource};
-pub use files::{RemoteEntry, RemoteList, TransferReport};
-pub use services::SessionServices;
+pub use files::{windows_name as validate_download_name, RemoteEntry, RemoteList, TransferReport};
+pub use services::{RemoteChange, SessionServices};
 
 use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use harbor_profile_store::HarborStore;
+use harbor_profile_store::{
+    host_key_id, local_forwards, monitors_server, HarborStore, LocalForward,
+};
 use russh::client::{self, Handle};
 use russh::keys::{
     self, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
 };
 use russh::{Channel, ChannelMsg};
-use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
@@ -138,10 +142,15 @@ impl Handler {
         let endpoint = self.endpoint.clone();
         let fp = fingerprint.to_string();
         let store = self.store.clone();
-        matches!(
-            tokio::task::spawn_blocking(move || store.trust(&endpoint, &fp)).await,
-            Ok(Ok(()))
-        )
+        match tokio::task::spawn_blocking(move || store.trust(&endpoint, &fp)).await {
+            Ok(Ok(())) => true,
+            _ => {
+                let _ = self.rejection.set(
+                    "서버 키를 저장하지 못했거나 저장된 키가 바뀌어 연결을 중단했습니다.".into(),
+                );
+                false
+            }
+        }
     }
 }
 
@@ -171,6 +180,14 @@ struct Auth {
     user: String,
     password: Option<Zeroizing<String>>,
     key: Option<(std::path::PathBuf, Option<Zeroizing<String>>)>,
+}
+
+struct Profile {
+    host: String,
+    port: u16,
+    auth: Auth,
+    monitor: bool,
+    forwards: Vec<LocalForward>,
 }
 
 /// Start one interactive terminal for a saved profile on the current Tokio runtime.
@@ -251,8 +268,7 @@ async fn drive(
         _ = wait_cancel(&mut cancel) => return Ok(()),
     };
 
-    let (session, channel, auth) = established;
-    drop(auth);
+    let (session, channel, forwards) = established;
     let session = Arc::new(session);
     settings.services.attach(&session);
 
@@ -262,11 +278,16 @@ async fn drive(
         sent=events.send(Event::Ready) => { if sent.is_err() { return Ok(()); } }
     }
 
+    let mut tunnels = tokio::task::JoinSet::new();
+    for rule in forwards {
+        tunnels.spawn(forward::serve(rule, session.clone(), events.clone()));
+    }
     let result = tokio::select! {
         biased;
         _ = wait_cancel(&mut cancel) => Ok(()),
         r = pump(channel, &events, input) => r,
     };
+    tunnels.shutdown().await;
     settings.services.end().await;
     shutdown(&session).await;
     result
@@ -287,10 +308,16 @@ async fn setup(
     settings: &Settings,
     events: mpsc::Sender<Event>,
     cancel: &mut watch::Receiver<bool>,
-) -> Result<(Handle<Handler>, Channel<client::Msg>, Auth), String> {
-    let (host, port, auth) = load_profile(store.clone(), &profile_id, supplied).await?;
-    let endpoint = serde_json::to_string(&json!([host.to_lowercase(), port]))
-        .map_err(|_| "endpoint encoding failed".to_string())?;
+) -> Result<(Handle<Handler>, Channel<client::Msg>, Vec<LocalForward>), String> {
+    let Profile {
+        host,
+        port,
+        auth,
+        monitor,
+        forwards,
+    } = load_profile(store.clone(), &profile_id, supplied).await?;
+    settings.services.configure_monitoring(monitor);
+    let endpoint = host_key_id(&host, port);
 
     let rejection = Arc::new(OnceLock::<String>::new());
     let handler = Handler {
@@ -304,6 +331,8 @@ async fn setup(
     let config = Arc::new(client::Config {
         inactivity_timeout: None,
         keepalive_interval: Some(KEEPALIVE),
+        // Keep enough SSH receive credit for a pipelined SFTP download over a WAN.
+        window_size: 8 * 1024 * 1024,
         ..Default::default()
     });
 
@@ -353,7 +382,7 @@ async fn setup(
         return Err("shell rejected".to_string());
     }
 
-    Ok((session, channel, auth))
+    Ok((session, channel, forwards))
 }
 
 async fn await_ack(channel: &mut Channel<client::Msg>, cancel: &mut watch::Receiver<bool>) -> bool {
@@ -375,7 +404,7 @@ async fn load_profile(
     store: Arc<HarborStore>,
     profile_id: &str,
     supplied: Option<String>,
-) -> Result<(String, u16, Auth), String> {
+) -> Result<Profile, String> {
     let id = profile_id.to_string();
     let res = tokio::task::spawn_blocking(move || {
         store.with_login(
@@ -423,7 +452,17 @@ async fn load_profile(
                     password = Some(Zeroizing::new(secret.to_string()));
                 }
 
-                Ok::<_, io::Error>((host, port, user, password, key))
+                Ok::<_, io::Error>(Profile {
+                    host,
+                    port,
+                    auth: Auth {
+                        user,
+                        password,
+                        key,
+                    },
+                    monitor: monitors_server(profile),
+                    forwards: local_forwards(profile.get("localForwards"))?,
+                })
             },
         )
     })
@@ -431,16 +470,7 @@ async fn load_profile(
     .map_err(|_| "profile load failed".to_string())?
     .map_err(|_| "profile load failed".to_string())?;
 
-    let (host, port, user, password, key) = res.map_err(|_| "invalid saved profile".to_string())?;
-    Ok((
-        host,
-        port,
-        Auth {
-            user,
-            password,
-            key,
-        },
-    ))
+    res.map_err(|error| format!("저장된 세션 설정을 읽을 수 없습니다. {error}"))
 }
 
 async fn authenticate(

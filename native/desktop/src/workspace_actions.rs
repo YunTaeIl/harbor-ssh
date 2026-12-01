@@ -14,7 +14,11 @@ use super::{
 enum Target {
     Tab(TabId),
     Profile(String, String),
-    Preset(String),
+    Preset {
+        id: String,
+        name: String,
+        description: String,
+    },
     Move(TabId, HWND),
 }
 
@@ -98,20 +102,6 @@ fn quick_entries(windows: &[Desk]) -> Result<Vec<(String, Target)>, String> {
     Ok(entries)
 }
 
-fn broadcast_entries(windows: &[Desk]) -> Vec<(String, Target)> {
-    windows
-        .iter()
-        .flat_map(|desk| &desk.tabs)
-        .filter(|tab| crate::pane_is_connected(tab.hwnd))
-        .map(|tab| {
-            (
-                format!("{} · 탭 {}", tab.label, tab.id),
-                Target::Tab(tab.id),
-            )
-        })
-        .collect()
-}
-
 fn preset_entries() -> Result<Vec<(String, Target)>, String> {
     let data = library()?;
     Ok(data["presets"]
@@ -119,9 +109,14 @@ fn preset_entries() -> Result<Vec<(String, Target)>, String> {
         .into_iter()
         .flatten()
         .filter_map(|preset| {
+            let name = preset["name"].as_str()?.to_owned();
             Some((
-                preset["name"].as_str()?.to_owned(),
-                Target::Preset(preset["id"].as_str()?.to_owned()),
+                name.clone(),
+                Target::Preset {
+                    id: preset["id"].as_str()?.to_owned(),
+                    name,
+                    description: preset["description"].as_str().unwrap_or("").to_owned(),
+                },
             ))
         })
         .collect())
@@ -148,6 +143,10 @@ unsafe fn move_entries(owner: HWND, windows: &[Desk]) -> Vec<(String, Target)> {
 }
 
 pub unsafe fn show(owner: HWND, kind: Kind) {
+    show_selected(owner, kind, None);
+}
+
+unsafe fn show_selected(owner: HWND, kind: Kind, preset_id: Option<&str>) {
     let prev = STATE.with(|state| state.borrow_mut().take());
     if let Some((previous, _)) = prev {
         close(previous);
@@ -155,7 +154,6 @@ pub unsafe fn show(owner: HWND, kind: Kind) {
     let windows = all_windows();
     let result = match kind {
         Kind::Quick => quick_entries(&windows),
-        Kind::Broadcast => Ok(broadcast_entries(&windows)),
         Kind::Presets => preset_entries(),
         Kind::Move => Ok(move_entries(owner, &windows)),
     };
@@ -166,13 +164,31 @@ pub unsafe fn show(owner: HWND, kind: Kind) {
             return;
         }
     };
+    let selected = preset_id.and_then(|wanted| {
+        built
+            .iter()
+            .position(|(_, target)| matches!(target, Target::Preset { id, .. } if id == wanted))
+    });
     let (entries, targets) = built
         .into_iter()
         .enumerate()
-        .map(|(id, (label, target))| (Entry { id, label }, target))
+        .map(|(id, (label, target))| {
+            let description = match &target {
+                Target::Preset { description, .. } => description.clone(),
+                _ => String::new(),
+            };
+            (
+                Entry {
+                    id,
+                    label,
+                    description,
+                },
+                target,
+            )
+        })
         .unzip();
     STATE.with(|state| *state.borrow_mut() = Some((owner, targets)));
-    if let Err(reason) = open(owner, kind, entries) {
+    if let Err(reason) = open(owner, kind, entries, selected) {
         discard(owner);
         notify(owner, &reason);
     }
@@ -191,42 +207,6 @@ fn resolve_tab(id: TabId) -> Option<(HWND, HWND)> {
                     .map(|tab| (desk.hwnd, tab.hwnd))
             })
     })
-}
-
-fn broadcast(targets: &[Target], ids: Vec<usize>, line: String) -> Result<(), String> {
-    if line.trim().is_empty() || line.chars().any(char::is_control) {
-        return Err("전송할 한 줄을 입력하세요.".into());
-    }
-    if ids.is_empty() {
-        return Err("전송할 탭을 선택하세요.".into());
-    }
-    let mut payload = line.into_bytes();
-    payload.push(b'\r');
-    let mut seen = HashSet::new();
-    let mut sent = 0;
-    let mut failed = 0;
-    for index in ids {
-        let Some(Target::Tab(id)) = targets.get(index) else {
-            continue;
-        };
-        if !seen.insert(*id) {
-            continue;
-        }
-        let result = resolve_tab(*id)
-            .map(|(_, pane)| pane)
-            .filter(|pane| crate::pane_is_connected(*pane))
-            .is_some_and(|pane| crate::send_to_pane(pane, &payload).is_ok());
-        if result {
-            sent += 1;
-        } else {
-            failed += 1;
-        }
-    }
-    if failed > 0 {
-        Err(format!("동시 명령 전송 {sent}개 성공, {failed}개 실패"))
-    } else {
-        Ok(())
-    }
 }
 
 pub unsafe fn dispatch(owner: HWND) {
@@ -258,14 +238,62 @@ pub unsafe fn dispatch(owner: HWND) {
             Some(Target::Profile(id, name)) => attach(owner, id, name, None, false).map(|_| ()),
             _ => return,
         },
-        Action::Broadcast(ids, line) => broadcast(&targets, ids, line),
         Action::RestorePreset(index) => match targets.get(index) {
-            Some(Target::Preset(id)) => workspace_presets::restore(owner, id),
+            Some(Target::Preset { id, .. }) => workspace_presets::restore(owner, id),
             _ => return,
         },
-        Action::SavePreset(name) => workspace_presets::save(owner, &name),
+        Action::SavePreset => {
+            let saved = crate::library_ui::preset_details(
+                owner,
+                "프리셋 저장",
+                "",
+                "",
+                |name, description| workspace_presets::save(owner, name, description),
+            );
+            show_selected(owner, Kind::Presets, saved.as_deref());
+            Ok(())
+        }
+        Action::EditPreset(index) => match targets.get(index) {
+            Some(Target::Preset {
+                id,
+                name,
+                description,
+            }) => {
+                crate::library_ui::preset_details(
+                    owner,
+                    "프리셋 편집",
+                    name,
+                    description,
+                    |name, description| {
+                        crate::connection::store()?
+                            .edit_preset(id, name, description)
+                            .map_err(|error| error.to_string())?;
+                        Ok(id.clone())
+                    },
+                );
+                show_selected(owner, Kind::Presets, Some(id));
+                Ok(())
+            }
+            _ => return,
+        },
+        Action::Shortcut(index) => match targets.get(index) {
+            Some(Target::Preset {
+                id,
+                name,
+                description,
+            }) => {
+                let result = super::preset_shortcut::create(owner, id, name, description);
+                show_selected(owner, Kind::Presets, Some(id));
+                result
+            }
+            _ => return,
+        },
         Action::DeletePreset(index) => match targets.get(index) {
-            Some(Target::Preset(id)) => workspace_presets::delete(id),
+            Some(Target::Preset { id, .. }) => {
+                let result = workspace_presets::delete(id);
+                show(owner, Kind::Presets);
+                result
+            }
             _ => return,
         },
         Action::Move(index) => match targets.get(index) {

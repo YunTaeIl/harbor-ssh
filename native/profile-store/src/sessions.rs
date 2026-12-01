@@ -179,6 +179,10 @@ impl HarborStore {
             return Err(invalid("invalid session input"));
         }
 
+        let tunnels = input
+            .get("localForwards")
+            .map(|value| crate::local_forwards(Some(value)))
+            .transpose()?;
         let remember = as_bool(input, "remember");
         let verify_on_connect = as_bool(input, "verifyOnConnect");
         let supplied_password = as_str(input, "password").unwrap_or("");
@@ -267,6 +271,15 @@ impl HarborStore {
                 Some(Value::Object(obj)) => obj.clone(),
                 _ => Map::new(),
             };
+            if let Some(monitor) = input.get("monitor").and_then(Value::as_bool) {
+                session.insert("monitor".into(), Value::Bool(monitor));
+            }
+            if let Some(tunnels) = &tunnels {
+                session.insert(
+                    "localForwards".into(),
+                    Value::Array(tunnels.iter().map(crate::LocalForward::to_value).collect()),
+                );
+            }
             session.insert("autoRemember".to_string(), Value::Bool(remember));
             session.insert("keyUnlocked".to_string(), Value::Bool(key_unlocked));
             session.insert(

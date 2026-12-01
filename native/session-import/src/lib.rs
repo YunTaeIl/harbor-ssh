@@ -6,6 +6,7 @@ mod normalize;
 mod preview;
 mod windterm;
 
+pub use decoding::decode as decode_text;
 pub use file::preview_file;
 pub use preview::Outcome;
 

@@ -6,21 +6,21 @@ use windows_sys::Win32::{
     UI::{Controls::Dialogs::*, Shell::*, WindowsAndMessaging::*},
 };
 
-pub(super) fn wide(value: &str) -> Vec<u16> {
+pub(crate) fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
 
-pub(super) unsafe fn text(window: HWND) -> String {
+pub(crate) unsafe fn text(window: HWND) -> String {
     let mut buffer = vec![0; GetWindowTextLengthW(window).max(0) as usize + 1];
     let used = GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32).max(0);
     String::from_utf16_lossy(&buffer[..used as usize])
 }
 
-pub(super) unsafe fn set_text(window: HWND, value: &str) {
+pub(crate) unsafe fn set_text(window: HWND, value: &str) {
     SetWindowTextW(window, wide(value).as_ptr());
 }
 
-pub(super) unsafe fn control(
+pub(crate) unsafe fn control(
     parent: HWND,
     id: i32,
     class: &str,
@@ -44,11 +44,20 @@ pub(super) unsafe fn control(
     );
     if !hwnd.is_null() {
         SendMessageW(hwnd, WM_SETFONT, crate::fonts::ui_font() as usize, 0);
+        if ex & WS_EX_CLIENTEDGE != 0 {
+            crate::theme::field(hwnd);
+        }
+        if class.eq_ignore_ascii_case("listbox") {
+            crate::theme::scrollbars(hwnd);
+        }
+        if class.eq_ignore_ascii_case("COMBOBOX") && style & 3 == CBS_DROPDOWNLIST as u32 {
+            crate::theme::combo(hwnd);
+        }
     }
     hwnd
 }
 
-pub(super) unsafe fn item(
+pub(crate) unsafe fn item(
     dlg: HWND,
     id: i32,
     class: &str,
@@ -78,6 +87,9 @@ pub(super) unsafe fn item(
         bounds.bottom - bounds.top,
         1,
     );
+    if class.eq_ignore_ascii_case("edit") && style & ES_MULTILINE as u32 == 0 {
+        crate::theme::center_edit(win);
+    }
     win
 }
 
@@ -89,7 +101,7 @@ struct EmptyDialog {
     title: u16,
 }
 
-pub(super) unsafe fn modal(owner: HWND, w: i16, h: i16, proc: DLGPROC, param: isize) -> isize {
+pub(crate) unsafe fn modal(owner: HWND, w: i16, h: i16, proc: DLGPROC, param: isize) -> isize {
     let template = EmptyDialog {
         header: DLGTEMPLATE {
             style: WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER as u32 | DS_MODALFRAME as u32,
@@ -114,18 +126,23 @@ pub(super) unsafe fn modal(owner: HWND, w: i16, h: i16, proc: DLGPROC, param: is
 }
 
 pub(super) unsafe fn pick(owner: HWND, key_file: bool) -> Option<PathBuf> {
-    let mut path = vec![0u16; 32768];
     let filter = if key_file {
         "개인 키 파일\0*.*\0"
     } else {
         "MobaXterm · WindTerm\0*.mxtsessions;*.moba;*.ini;*.sessions;*.json\0모든 파일\0*.*\0"
     };
-    let filter = wide(filter);
-    let title = wide(if key_file {
+    let title = if key_file {
         "개인 키 파일 선택"
     } else {
         "세션 파일 선택"
-    });
+    };
+    pick_file(owner, title, filter)
+}
+
+pub(crate) unsafe fn pick_file(owner: HWND, title: &str, filter: &str) -> Option<PathBuf> {
+    let mut path = vec![0u16; 32768];
+    let filter = wide(filter);
+    let title = wide(title);
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,

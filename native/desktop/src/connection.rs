@@ -79,7 +79,6 @@ pub fn shutdown() {
 }
 
 pub struct Connection {
-    profile_id: String,
     terminal: Option<Terminal>,
     handle: Handle,
     pending: RefCell<PendingInput>,
@@ -165,7 +164,7 @@ impl Connection {
             let _guard = handle.enter();
             connect(
                 store,
-                profile_id.clone(),
+                profile_id,
                 supplied,
                 u32::from(cols),
                 u32::from(rows),
@@ -175,7 +174,6 @@ impl Connection {
         wake.schedule();
         Ok(Self {
             wake,
-            profile_id,
             terminal: Some(terminal),
             handle,
             pending: RefCell::default(),
@@ -206,11 +204,10 @@ impl Connection {
         )
     }
 
-    pub fn services(&self) -> Option<(SessionServices, Handle, String)> {
+    pub fn services(&self) -> Option<(SessionServices, Handle)> {
         Some((
             self.terminal.as_ref()?.services.clone(),
             self.handle.clone(),
-            self.profile_id.clone(),
         ))
     }
 }

@@ -2,12 +2,14 @@ use super::win::wide;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use windows_sys::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::*,
     UI::{Controls::*, WindowsAndMessaging::SendMessageW},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Node {
+    Recent,
     All,
     Folder(String),
     Profile(String),
@@ -172,6 +174,14 @@ impl Catalog {
         out
     }
 
+    pub(super) fn recent(&self, ids: &[String]) -> Vec<usize> {
+        let mut seen = HashSet::new();
+        ids.iter()
+            .filter_map(|id| self.session_by_id.get(id).copied())
+            .filter(|index| seen.insert(*index))
+            .collect()
+    }
+
     pub(super) fn folder_path(&self, id: &str) -> &str {
         self.paths.get(id).map(String::as_str).unwrap_or("")
     }
@@ -214,9 +224,64 @@ pub(super) fn address(p: &Value) -> String {
 pub(super) struct Tree {
     by_handle: HashMap<HTREEITEM, Node>,
     handles: HashMap<Node, HTREEITEM>,
+    images: HIMAGELIST,
 }
 
 impl Tree {
+    pub(super) unsafe fn set_icons(&mut self, tree: HWND) {
+        let dc = GetDC(tree);
+        let image_dc = CreateCompatibleDC(dc);
+        let bitmap = CreateCompatibleBitmap(dc, 36, 16);
+        ReleaseDC(tree, dc);
+        let previous = SelectObject(image_dc, bitmap);
+        let mask = crate::rgb(255, 0, 255);
+        let background = CreateSolidBrush(mask);
+        FillRect(
+            image_dc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: 36,
+                bottom: 16,
+            },
+            background,
+        );
+        DeleteObject(background);
+        let color = if crate::theme::enabled() {
+            crate::theme::ACCENT
+        } else {
+            GetSysColor(COLOR_WINDOWTEXT)
+        };
+        let pen = CreatePen(PS_SOLID, 1, color);
+        let old_pen = SelectObject(image_dc, pen);
+        let old_brush = SelectObject(image_dc, GetStockObject(NULL_BRUSH));
+        let folder = [
+            POINT { x: 1, y: 13 },
+            POINT { x: 1, y: 4 },
+            POINT { x: 6, y: 4 },
+            POINT { x: 8, y: 6 },
+            POINT { x: 14, y: 6 },
+            POINT { x: 14, y: 13 },
+            POINT { x: 1, y: 13 },
+        ];
+        Polyline(image_dc, folder.as_ptr(), folder.len() as i32);
+        for top in [3, 9] {
+            Rectangle(image_dc, 20, top, 33, top + 5);
+            SetPixelV(image_dc, 23, top + 2, color);
+        }
+        SelectObject(image_dc, old_brush);
+        SelectObject(image_dc, old_pen);
+        SelectObject(image_dc, previous);
+        DeleteObject(pen);
+        DeleteDC(image_dc);
+        self.images = ImageList_Create(18, 16, ILC_COLOR32 | ILC_MASK, 2, 0);
+        if self.images != 0 {
+            ImageList_AddMasked(self.images, bitmap, mask);
+            SendMessageW(tree, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, self.images);
+        }
+        DeleteObject(bitmap);
+    }
+
     unsafe fn insert(
         &mut self,
         tree: HWND,
@@ -225,9 +290,12 @@ impl Tree {
         label: &str,
     ) -> HTREEITEM {
         let mut text = wide(label);
+        let image = i32::from(matches!(node, Node::Profile(_)));
         let item = TVITEMW {
-            mask: TVIF_TEXT,
+            mask: TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE,
             pszText: text.as_mut_ptr(),
+            iImage: image,
+            iSelectedImage: image,
             ..Default::default()
         };
         let record = TVINSERTSTRUCTW {
@@ -247,7 +315,13 @@ impl Tree {
         }
         handle
     }
-    pub(super) unsafe fn rebuild(&mut self, tree: HWND, model: &Catalog, scope: &str) {
+    pub(super) unsafe fn rebuild(
+        &mut self,
+        tree: HWND,
+        model: &Catalog,
+        scope: &str,
+        compact: bool,
+    ) {
         let collapsed: HashSet<_> = self
             .handles
             .iter()
@@ -272,6 +346,9 @@ impl Tree {
         SendMessageW(tree, TVM_DELETEITEM, 0, TVI_ROOT);
         self.handles.clear();
         self.by_handle.clear();
+        if !compact {
+            self.insert(tree, TVI_ROOT, Node::Recent, "최근 연결");
+        }
         let root = self.insert(tree, TVI_ROOT, Node::All, "모든 세션");
         for id in &model.ordered {
             let parent_id = s(&model.folders[model.folder_by_id[id]], "parentId");
@@ -317,7 +394,9 @@ impl Tree {
         self.by_handle.get(&handle).cloned()
     }
     pub(super) unsafe fn select_scope(&self, tree: HWND, scope: &str) {
-        let node = if scope == "*" {
+        let node = if scope == super::RECENT_SCOPE {
+            Node::Recent
+        } else if scope == "*" {
             Node::All
         } else {
             Node::Folder(scope.into())
@@ -328,6 +407,13 @@ impl Tree {
     }
 }
 
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if self.images != 0 {
+            unsafe { ImageList_Destroy(self.images) };
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

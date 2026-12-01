@@ -6,22 +6,28 @@ use std::rc::Rc;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::services_actions::{Actions, Event};
+use crate::services_actions::{Actions, DownloadRequest, Event};
 use crate::services_preferences::{save_download_folder, saved_download_folder};
+use crate::services_table::{self as table, Sort};
 use crate::services_tools::{
-    compare_filenames, default_download_folder, entry_text, favorites, metrics_text, pick_files,
-    pick_folder, pick_folder_at, remove_favorite, toggle_favorite,
+    default_download_folder, entry_cells, metrics_text, pick_files, pick_folder, pick_folder_at,
 };
 
+#[path = "services_directory.rs"]
+mod directory;
+#[path = "services_menu.rs"]
+mod menu;
 #[path = "services_drag.rs"]
 mod services_drag;
 
 const CLS: &str = "HarborSessionServices";
 const TITLE: &str = "원격 파일 및 서버 상태";
 const TIMER_ID: usize = 1;
+const BEGIN_DRAG: u32 = WM_APP + 1;
 
 const ID_PARENT: i32 = 100;
 const ID_PATH: i32 = 101;
@@ -36,11 +42,9 @@ const ID_DEST: i32 = 109;
 const ID_METRICS: i32 = 110;
 const ID_STATUS: i32 = 111;
 const ID_HISTORY: i32 = 112;
-const ID_FAV_TOGGLE: i32 = 115;
-const ID_FAV_COMBO: i32 = 116;
-const ID_FAV_REMOVE: i32 = 117;
-const ID_COLUMNS: i32 = 118;
+const ID_FOLLOW: i32 = 115;
 const ID_TRANSFER_STATUS: i32 = 119;
+const ID_HEADING: i32 = 120;
 
 thread_local! {
     static PANELS: RefCell<HashMap<usize, Rc<Panel>>> = RefCell::new(HashMap::new());
@@ -49,18 +53,22 @@ thread_local! {
 struct Panel {
     hwnd: HWND,
     owner: HWND,
-    profile: String,
-    store: std::sync::Arc<harbor_profile_store::HarborStore>,
     actions: RefCell<Actions>,
     remote: RefCell<Option<harbor_ssh_transport::RemoteList>>,
     requested_path: RefCell<String>,
     pending: Cell<bool>,
-    resize_start: Cell<Option<i32>>,
-    sizing: Cell<bool>,
+    sort: Cell<Sort>,
+    table_width: Cell<i32>,
+    table_busy: Cell<bool>,
+    selection_before_reload: RefCell<Vec<String>>,
+    drag_entry: RefCell<Option<harbor_ssh_transport::RemoteEntry>>,
+    docked: bool,
+    metrics_here: Cell<bool>,
     history_indices: RefCell<HashMap<u64, i32>>,
     expanded: Cell<bool>,
     active: Cell<bool>,
-    favs: RefCell<Vec<String>>,
+    pending_follow: RefCell<Option<String>>,
+    directory_watch: RefCell<directory::DirectoryWatch>,
     font: HFONT,
     dest: RefCell<PathBuf>,
 }
@@ -102,38 +110,48 @@ unsafe fn create_children(p: &Panel) {
         (ID_UPLOAD_FOLDER, "BUTTON", "폴더 올리기", WS_TABSTOP),
         (ID_DOWNLOAD, "BUTTON", "선택 다운로드", WS_TABSTOP),
         (ID_CHOOSE_DEST, "BUTTON", "저장 위치 변경", WS_TABSTOP),
-        (ID_DEST, "STATIC", "", 0),
+        // SS_PATHELLIPSIS | SS_NOPREFIX keeps the path on the available single line.
+        (ID_DEST, "STATIC", "", 0x8000 | 0x80),
         (
             ID_LIST,
-            "LISTBOX",
+            "SysListView32",
             "",
-            WS_TABSTOP | WS_HSCROLL | WS_VSCROLL | LBS_NOTIFY as u32 | WS_BORDER,
+            WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS,
         ),
         (
-            ID_FAV_COMBO,
-            "COMBOBOX",
-            "",
-            WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
+            ID_FOLLOW,
+            "BUTTON",
+            "터미널 경로 따라가기",
+            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         ),
-        (ID_FAV_TOGGLE, "BUTTON", "현재 경로 즐겨찾기", WS_TABSTOP),
-        (ID_FAV_REMOVE, "BUTTON", "즐겨찾기 삭제", WS_TABSTOP),
-        (
-            ID_COLUMNS,
-            "STATIC",
-            "이름 · 종류 · 권한 · 수정 날짜 · 크기",
-            0,
-        ),
-        (ID_TRANSFER_STATUS, "STATIC", "전송 대기", 0),
+        (ID_TRANSFER_STATUS, "STATIC", "전송 대기", 0x80), // SS_NOPREFIX
         (ID_METRICS, "STATIC", "서버 상태 측정 중", 0),
-        (ID_STATUS, "STATIC", "", 0),
+        (ID_STATUS, "STATIC", "", 0x8000 | 0x80), // SS_PATHELLIPSIS | SS_NOPREFIX
+        (ID_HEADING, "STATIC", "원격 파일", 0),
         (
             ID_HISTORY,
             "LISTBOX",
             "",
-            WS_TABSTOP | WS_HSCROLL | WS_VSCROLL | WS_BORDER | LBS_NOINTEGRALHEIGHT as u32,
+            WS_TABSTOP
+                | WS_HSCROLL
+                | WS_VSCROLL
+                | WS_BORDER
+                | LBS_NOINTEGRALHEIGHT as u32
+                | crate::theme::TEXT_LIST,
         ),
     ];
-    for (id, class, label, style) in controls {
+    for (id, class, mut label, style) in controls {
+        if (p.docked && id == ID_HISTORY) || (!p.docked && id == ID_HEADING) {
+            continue;
+        }
+        if p.docked {
+            label = match id {
+                ID_DOWNLOAD => "다운로드",
+                ID_CHOOSE_DEST => "저장 위치",
+                ID_REFRESH => "갱신",
+                _ => label,
+            };
+        }
         let control = CreateWindowExW(
             0,
             wide(class).as_ptr(),
@@ -149,6 +167,23 @@ unsafe fn create_children(p: &Panel) {
             std::ptr::null(),
         );
         SendMessageW(control, WM_SETFONT, p.font as usize, 0);
+        if style & WS_BORDER != 0 {
+            crate::theme::field(control);
+        }
+        if id == ID_PATH {
+            crate::theme::center_edit(control);
+        }
+        if id == ID_METRICS {
+            crate::metrics_view::attach(control);
+        }
+        if id == ID_HISTORY {
+            crate::theme::text_list(control);
+            crate::theme::scrollbars(control);
+        }
+        if id == ID_LIST {
+            table::setup(control);
+            crate::theme::scrollbars(control);
+        }
     }
 }
 
@@ -178,10 +213,12 @@ unsafe fn dpi(hwnd: HWND) -> i32 {
 fn scaled(n: i32, from: i32, to: i32) -> i32 {
     ((i64::from(n) * i64::from(to) + i64::from(from) / 2) / i64::from(from)) as i32
 }
-unsafe fn client_width(hwnd: HWND) -> i32 {
-    let mut r = RECT::default();
-    GetClientRect(hwnd, &mut r);
-    scaled(r.right, dpi(hwnd), 96)
+pub unsafe fn from_dip(hwnd: HWND, value: i32) -> i32 {
+    scaled(value, 96, dpi(hwnd))
+}
+
+pub unsafe fn to_dip(hwnd: HWND, value: i32) -> i32 {
+    scaled(value, dpi(hwnd), 96)
 }
 unsafe fn outer_size(hwnd: HWND, width: i32, height: i32) -> (i32, i32) {
     let d = dpi(hwnd);
@@ -195,7 +232,8 @@ unsafe fn outer_size(hwnd: HWND, width: i32, height: i32) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
 
-unsafe fn layout(hwnd: HWND) {
+unsafe fn layout(p: &Panel) {
+    let hwnd = p.hwnd;
     let mut r = RECT::default();
     GetClientRect(hwnd, &mut r);
     let d = dpi(hwnd);
@@ -222,6 +260,60 @@ unsafe fn layout(hwnd: HWND) {
             place(*id, pad + i as i32 * (width + gap), y, width, row);
         }
     };
+    if p.docked {
+        let button_width = (inner / 3).clamp(64, 90);
+        place(
+            ID_HEADING,
+            pad,
+            pad + 6,
+            inner - 2 * (button_width + gap),
+            row,
+        );
+        place(
+            ID_UPLOAD_FILE,
+            w - pad - 2 * button_width - gap,
+            pad,
+            button_width,
+            row,
+        );
+        place(
+            ID_UPLOAD_FOLDER,
+            w - pad - button_width,
+            pad,
+            button_width,
+            row,
+        );
+        let path_y = pad + row + gap;
+        place(ID_PARENT, pad, path_y, 35, row);
+        place(ID_PATH, pad + 39, path_y, inner - 39 - 97, row);
+        place(ID_GO, w - pad - 93, path_y, 37, row);
+        place(ID_REFRESH, w - pad - 52, path_y, 52, row);
+        let follow_y = path_y + row + gap;
+        place(ID_FOLLOW, pad, follow_y, inner, 20);
+        let list_y = follow_y + 23;
+        let footer_y = (h - pad - 25).max(list_y + 84);
+        let transfer_y = footer_y - 39;
+        let available = (transfer_y - 19 - list_y - 36).max(0);
+        let metrics_h = if p.metrics_here.get() && available >= crate::metrics_view::HEIGHT {
+            crate::metrics_view::HEIGHT
+        } else {
+            0
+        };
+        let status_y = transfer_y - 19 - metrics_h;
+        place(ID_LIST, pad, list_y, inner, (status_y - list_y - 3).max(30));
+        table::fit(get(hwnd, ID_LIST), scaled(inner, 96, d), &p.table_width);
+        place(ID_STATUS, pad, status_y, inner, 18);
+        ShowWindow(
+            get(hwnd, ID_METRICS),
+            if metrics_h > 0 { SW_SHOWNA } else { SW_HIDE },
+        );
+        place(ID_METRICS, pad, status_y + 18, inner, metrics_h);
+        place(ID_TRANSFER_STATUS, pad, transfer_y, inner, 36);
+        place(ID_DOWNLOAD, pad, footer_y, 76, 24);
+        place(ID_CHOOSE_DEST, w - pad - 54, footer_y, 54, 24);
+        place(ID_DEST, pad + 80, footer_y + 5, inner - 138, 18);
+        return;
+    }
     let narrow = w < 680;
     let (body_top, body_w) = if narrow {
         place(ID_PATH, pad, pad, inner - 52 - gap, row);
@@ -235,12 +327,10 @@ unsafe fn layout(hwnd: HWND) {
         y += row + gap;
         place(ID_DEST, pad, y, inner, 17);
         y += 19;
-        place(ID_FAV_COMBO, pad, y, inner, 148);
+        place(ID_FOLLOW, pad, y, inner, row);
         y += row + gap;
-        buttons(&[ID_FAV_TOGGLE, ID_FAV_REMOVE], y);
-        y += row + gap;
-        place(ID_METRICS, pad, y, inner, 39);
-        y += 41;
+        place(ID_METRICS, pad, y, inner, crate::metrics_view::HEIGHT);
+        y += crate::metrics_view::HEIGHT + gap;
         (y, inner)
     } else {
         place(ID_PARENT, pad, pad, 52, row);
@@ -262,74 +352,31 @@ unsafe fn layout(hwnd: HWND) {
         let top = y + row + gap;
         let aside = (inner / 4).clamp(172, 290);
         let rx = w - pad - aside;
-        place(ID_FAV_COMBO, rx, top, aside, 160);
-        place(ID_FAV_TOGGLE, rx, top + row + gap, aside, row);
-        place(ID_FAV_REMOVE, rx, top + 2 * (row + gap), aside, row);
-        place(ID_METRICS, rx, top + 3 * (row + gap), aside, 100);
+        place(ID_FOLLOW, rx, top, aside, row);
+        place(
+            ID_METRICS,
+            rx,
+            top + row + gap,
+            aside,
+            crate::metrics_view::HEIGHT,
+        );
         (top, inner - aside - gap)
     };
     let hist = if narrow { 72 } else { 92 };
     let history_y = (h - pad - hist).max(body_top + 87);
-    let transfer_y = history_y - 22;
+    let transfer_y = history_y - 38;
     let status_y = transfer_y - 20;
-    place(ID_COLUMNS, pad, body_top, body_w, 18);
     place(
         ID_LIST,
         pad,
-        body_top + 19,
+        body_top,
         body_w,
-        (status_y - body_top - 23).max(30),
+        (status_y - body_top - 4).max(30),
     );
+    table::fit(get(hwnd, ID_LIST), scaled(body_w, 96, d), &p.table_width);
     place(ID_STATUS, pad, status_y, inner, 19);
-    place(ID_TRANSFER_STATUS, pad, transfer_y, inner, 21);
+    place(ID_TRANSFER_STATUS, pad, transfer_y, inner, 35);
     place(ID_HISTORY, pad, history_y, inner, hist);
-}
-
-unsafe fn load_favorites(p: &Panel) {
-    let hwnd = p.hwnd;
-    let profile = p.profile.clone();
-    let store = p.store.clone();
-    let result = favorites(&store, &profile);
-    let combo = get(hwnd, ID_FAV_COMBO);
-    let selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
-    let previous = usize::try_from(selected)
-        .ok()
-        .and_then(|i| p.favs.borrow().get(i).cloned());
-    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-    p.favs.borrow_mut().clear();
-    match result {
-        Ok(v) => {
-            for f in &v {
-                let w = wide(f);
-                SendMessageW(combo, CB_ADDSTRING, 0, w.as_ptr() as isize);
-            }
-            *p.favs.borrow_mut() = v;
-            let current = current_path(p);
-            let favs = p.favs.borrow();
-            let choice = current
-                .as_ref()
-                .and_then(|path| favs.iter().position(|s| s == path))
-                .or_else(|| {
-                    previous
-                        .as_ref()
-                        .and_then(|path| favs.iter().position(|s| s == path))
-                });
-            if let Some(i) = choice {
-                SendMessageW(combo, CB_SETCURSEL, i, 0);
-            }
-            EnableWindow(get(hwnd, ID_FAV_REMOVE), choice.is_some() as i32);
-            set_text(
-                hwnd,
-                ID_FAV_TOGGLE,
-                if current.as_ref().is_some_and(|cur| favs.contains(cur)) {
-                    "현재 경로 해제"
-                } else {
-                    "현재 경로 즐겨찾기"
-                },
-            );
-        }
-        Err(e) => append_history(p, &format!("즐겨찾기 오류: {}", e)),
-    }
 }
 
 unsafe fn measured_text(p: &Panel, text: &[u16]) -> usize {
@@ -354,6 +401,9 @@ unsafe fn append_history(p: &Panel, line: &str) {
     history_row(p, None, line);
 }
 unsafe fn history_row(p: &Panel, id: Option<u64>, line: &str) {
+    if p.docked {
+        return;
+    }
     let h = get(p.hwnd, ID_HISTORY);
     let n = SendMessageW(h, LB_GETCOUNT, 0, 0) as i32;
     let previous = id.and_then(|id| p.history_indices.borrow().get(&id).copied());
@@ -398,60 +448,126 @@ unsafe fn current_path(p: &Panel) -> Option<String> {
     r.as_ref().map(|l| l.current.clone())
 }
 
+pub unsafe fn follow_path(owner: HWND, path: &str) {
+    if let Some(panel) = for_owner(owner) {
+        panel.pending_follow.replace(Some(path.to_owned()));
+        apply_follow(&panel);
+    }
+}
+
+unsafe fn apply_follow(p: &Panel) {
+    if !p.active.get()
+        || !p.expanded.get()
+        || IsWindowVisible(p.hwnd) == 0
+        || GetFocus() == get(p.hwnd, ID_PATH)
+    {
+        return;
+    }
+    if let Some(path) = p.pending_follow.take() {
+        let current = if p.pending.get() {
+            p.requested_path.borrow().clone()
+        } else {
+            current_path(p).unwrap_or_default()
+        };
+        if current != path {
+            start_list(p, path);
+        }
+    }
+}
+
+unsafe fn poll_directory(p: &Panel) {
+    let (enabled, reported) = crate::terminal_follow(p.owner, None);
+    let activity = (enabled
+        && reported.is_none()
+        && p.active.get()
+        && p.expanded.get()
+        && IsWindowVisible(p.hwnd) != 0
+        && IsIconic(GetAncestor(p.hwnd, GA_ROOT)) == 0)
+        .then(|| crate::terminal_activity(p.owner));
+    let path = p
+        .directory_watch
+        .borrow_mut()
+        .poll(activity, &p.actions.borrow());
+    if let Some(path) = path {
+        p.pending_follow.replace(Some(path));
+    }
+    apply_follow(p);
+}
+
 unsafe fn start_list(p: &Panel, path: String) {
     set_status(p, "불러오는 중...");
-    services_drag::cancel(get(p.hwnd, ID_LIST));
+    if !p.pending.get() {
+        p.selection_before_reload.replace(selected_paths(p));
+    }
+    p.drag_entry.take();
     *p.requested_path.borrow_mut() = path.clone();
     p.pending.set(true);
     update_navigation(p);
-    SendMessageW(get(p.hwnd, ID_LIST), LB_RESETCONTENT, 0, 0);
+    SendMessageW(get(p.hwnd, ID_LIST), LVM_DELETEALLITEMS, 0, 0);
     p.actions.borrow_mut().list(path);
 }
 
 unsafe fn update_navigation(p: &Panel) {
     let list = p.remote.borrow();
     let ready = !p.pending.get() && list.is_some();
-    for id in [ID_UPLOAD_FILE, ID_UPLOAD_FOLDER, ID_DOWNLOAD, ID_FAV_TOGGLE] {
+    for id in [ID_UPLOAD_FILE, ID_UPLOAD_FOLDER] {
         EnableWindow(get(p.hwnd, id), ready as i32);
     }
     EnableWindow(
         get(p.hwnd, ID_PARENT),
         (ready && list.as_ref().is_some_and(|d| d.parent != d.current)) as i32,
     );
+    drop(list);
+    update_download(p);
 }
-unsafe fn populate_list(p: &Panel, l: &harbor_ssh_transport::RemoteList) {
-    let lb = get(p.hwnd, ID_LIST);
-    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
-    let mut width = 0;
-    for e in &l.entries {
-        let t = entry_text(e);
-        let w = wide(&t);
-        SendMessageW(lb, LB_ADDSTRING, 0, w.as_ptr() as isize);
-        width = width.max(measured_text(p, &w));
-    }
-    SendMessageW(lb, LB_SETHORIZONTALEXTENT, width, 0);
-    let path = wide(&l.current);
-    SetWindowTextW(get(p.hwnd, ID_PATH), path.as_ptr());
+
+unsafe fn update_download(p: &Panel) {
+    let available =
+        !p.pending.get() && selected_entries(p).iter().any(|item| item.file || item.dir);
+    EnableWindow(get(p.hwnd, ID_DOWNLOAD), i32::from(available));
+}
+
+unsafe fn rebuild_table(p: &Panel, selected: &[String]) {
+    let (rows, selected) = {
+        let remote = p.remote.borrow();
+        let Some(remote) = remote.as_ref() else {
+            return;
+        };
+        let sort = p.sort.get();
+        let mut order: Vec<_> = remote.entries.iter().enumerate().collect();
+        order.sort_by(|a, b| sort.compare(a.1, b.1));
+        let paths: std::collections::HashSet<_> = selected.iter().map(String::as_str).collect();
+        let selected = remote
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| paths.contains(entry.path.as_str()).then_some(index))
+            .collect();
+        let rows: Vec<_> = order
+            .into_iter()
+            .map(|(index, entry)| (index, entry_cells(entry)))
+            .collect();
+        (rows, selected)
+    };
+    let list = get(p.hwnd, ID_LIST);
+    p.table_busy.set(true);
+    table::replace(list, &rows, &selected);
+    table::sort_marker(list, p.sort.get());
+    p.table_busy.set(false);
+    update_download(p);
 }
 
 unsafe fn handle_event(p: &Panel, ev: Event) {
     match ev {
-        Event::Listed(Ok(mut l)) => {
+        Event::Listed(Ok(l)) => {
             p.pending.set(false);
-            l.entries.sort_by(|a, b| {
-                b.dir
-                    .cmp(&a.dir)
-                    .then_with(|| compare_filenames(&a.name, &b.name))
-            });
-            populate_list(p, &l);
             let cur = l.current.clone();
+            let empty = l.entries.is_empty();
             *p.requested_path.borrow_mut() = cur.clone();
             *p.remote.borrow_mut() = Some(l);
-            let empty = p
-                .remote
-                .borrow()
-                .as_ref()
-                .is_some_and(|dir| dir.entries.is_empty());
+            set_text(p.hwnd, ID_PATH, &cur);
+            let selected = p.selection_before_reload.take();
+            rebuild_table(p, &selected);
             set_status(
                 p,
                 &if empty {
@@ -461,24 +577,35 @@ unsafe fn handle_event(p: &Panel, ev: Event) {
                 },
             );
             update_navigation(p);
-            load_favorites(p);
         }
         Event::Listed(Err(e)) => {
             p.pending.set(false);
-            if let Some(previous) = p.remote.borrow().as_ref() {
-                populate_list(p, previous);
-                *p.requested_path.borrow_mut() = previous.current.clone();
+            if let Some(previous) = current_path(p) {
+                set_text(p.hwnd, ID_PATH, &previous);
+                *p.requested_path.borrow_mut() = previous;
+                let selected = p.selection_before_reload.take();
+                rebuild_table(p, &selected);
             }
             update_navigation(p);
             set_status(p, &format!("목록 오류: {}", e));
             append_history(p, &format!("목록 실패: {}", e));
         }
-        Event::Metrics(Ok(v)) => {
-            let t = metrics_text(&v);
-            set_text(p.hwnd, ID_METRICS, &t);
+        Event::Metrics(result) => {
+            let text = match result {
+                Ok(value) => metrics_text(&value),
+                Err(error) => format!("메트릭 오류: {error}"),
+            };
+            set_text(p.hwnd, ID_METRICS, &text);
+            if p.docked {
+                workspace_notice(p, crate::workspace::PANE_METRICS_CHANGED);
+            }
         }
-        Event::Metrics(Err(e)) => {
-            set_text(p.hwnd, ID_METRICS, &format!("메트릭 오류: {}", e));
+        Event::Changed { dir, line } => {
+            set_text(p.hwnd, ID_TRANSFER_STATUS, &line);
+            append_history(p, &line);
+            if !p.pending.get() && current_path(p).as_deref() == Some(dir.as_str()) {
+                start_list(p, dir);
+            }
         }
         Event::Job { id, line } => {
             history_row(p, Some(id), &line);
@@ -488,6 +615,8 @@ unsafe fn handle_event(p: &Panel, ev: Event) {
             id,
             refresh_dir,
             line,
+            open_local,
+            conflict,
         } => {
             history_row(p, Some(id), &line);
             set_text(p.hwnd, ID_TRANSFER_STATUS, &line);
@@ -495,6 +624,18 @@ unsafe fn handle_event(p: &Panel, ev: Event) {
                 refresh_dir.filter(|dir| !p.pending.get() && current_path(p).as_ref() == Some(dir))
             {
                 start_list(p, dir);
+            }
+            if let Some(path) = open_local {
+                let root = GetAncestor(p.hwnd, GA_ROOT);
+                if !root.is_null() {
+                    if let Err(error) = crate::services_dialogs::open_local(root, &path) {
+                        set_text(p.hwnd, ID_TRANSFER_STATUS, &error);
+                        append_history(p, &error);
+                    }
+                }
+            }
+            if let Some(request) = conflict {
+                choose_download(p, request);
             }
         }
     }
@@ -508,14 +649,23 @@ unsafe fn poll_events(p: &Panel) {
 }
 
 unsafe fn selected_entry(p: &Panel) -> Option<harbor_ssh_transport::RemoteEntry> {
-    let lb = get(p.hwnd, ID_LIST);
-    let idx = SendMessageW(lb, LB_GETCURSEL, 0, 0) as i32;
-    if idx < 0 {
-        return None;
-    }
-    let r = p.remote.borrow();
-    let l = r.as_ref()?;
-    l.entries.get(idx as usize).cloned()
+    let index = table::selected(get(p.hwnd, ID_LIST))?;
+    p.remote.borrow().as_ref()?.entries.get(index).cloned()
+}
+
+unsafe fn selected_entries(p: &Panel) -> Vec<harbor_ssh_transport::RemoteEntry> {
+    let list = get(p.hwnd, ID_LIST);
+    table::selected_rows(list)
+        .into_iter()
+        .filter_map(|row| row_entry(p, list, row))
+        .collect()
+}
+
+unsafe fn selected_paths(p: &Panel) -> Vec<String> {
+    selected_entries(p)
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect()
 }
 
 unsafe fn refresh_dest(p: &Panel) {
@@ -524,15 +674,99 @@ unsafe fn refresh_dest(p: &Panel) {
     set_text(p.hwnd, ID_DEST, &format!("저장: {}", d.display()));
 }
 
+unsafe fn download_entry(p: &Panel, entry: harbor_ssh_transport::RemoteEntry, folder: PathBuf) {
+    choose_download(
+        p,
+        DownloadRequest {
+            remote: entry.path,
+            folder,
+            name: entry.name,
+            file: entry.file,
+        },
+    );
+}
+
+unsafe fn download_batch(
+    p: &Panel,
+    entries: Vec<harbor_ssh_transport::RemoteEntry>,
+    folder: PathBuf,
+) {
+    let mut count = 0;
+    for entry in entries {
+        if entry.file || entry.dir {
+            if !find_panel(p.hwnd).is_some_and(|panel| std::ptr::eq(p, panel.as_ref())) {
+                return;
+            }
+            download_entry(p, entry, folder.clone());
+            count += 1;
+        }
+    }
+    if count == 0 {
+        set_status(p, "일반 파일 또는 폴더를 선택하세요.");
+    }
+}
+
+unsafe fn choose_download(p: &Panel, mut request: DownloadRequest) {
+    use crate::services_dialogs::{self, Conflict};
+    use harbor_ssh_transport::DownloadTarget;
+
+    let root = GetAncestor(p.hwnd, GA_ROOT);
+    let mut target = DownloadTarget::Original;
+    loop {
+        let path = request.folder.join(&request.name);
+        let existing = std::fs::symlink_metadata(&path).ok();
+        let reserved = p
+            .actions
+            .borrow()
+            .reserved_download(&request.folder, &request.name);
+        if existing.is_none() && !reserved {
+            break;
+        }
+        let can_overwrite = request.file
+            && existing
+                .as_ref()
+                .is_none_or(|meta| meta.is_file() && !meta.file_type().is_symlink());
+        match services_dialogs::download_conflict(root, &path, can_overwrite) {
+            Some(Conflict::Overwrite) => {
+                target = DownloadTarget::Overwrite(request.name.clone());
+                break;
+            }
+            Some(Conflict::Rename) => {
+                let Some(name) =
+                    services_dialogs::download_name(root, &request.name, &request.folder)
+                else {
+                    return;
+                };
+                target = DownloadTarget::Rename(name.clone());
+                request.name = name;
+            }
+            Some(Conflict::AutoNumber) => {
+                target = DownloadTarget::AutoNumber(request.name.clone());
+                break;
+            }
+            None => return,
+        }
+    }
+    if find_panel(p.hwnd).is_some_and(|panel| std::ptr::eq(p, panel.as_ref())) {
+        if matches!(target, DownloadTarget::Original)
+            && request.remote.trim_end_matches('/').rsplit('/').next()
+                != Some(request.name.as_str())
+        {
+            target = DownloadTarget::Rename(request.name.clone());
+        }
+        p.actions.borrow_mut().download(request, target);
+    }
+}
+
 unsafe fn command(p: &Panel, id: i32, code: u32) {
     let hwnd = p.hwnd;
-    if id != ID_FAV_COMBO && id != ID_LIST && code != BN_CLICKED {
+    if code != BN_CLICKED {
         return;
     }
     if p.pending.get()
         && matches!(
             id,
-            ID_UPLOAD_FILE | ID_UPLOAD_FOLDER | ID_DOWNLOAD | ID_PARENT | ID_FAV_TOGGLE
+            ID_UPLOAD_FILE | ID_UPLOAD_FOLDER | ID_DOWNLOAD | ID_PARENT
         )
     {
         return;
@@ -557,7 +791,7 @@ unsafe fn command(p: &Panel, id: i32, code: u32) {
         ID_UPLOAD_FILE => {
             let dest = current_path(p);
             if let Some(d) = dest {
-                let files = pick_files(hwnd);
+                let files = pick_files(GetAncestor(hwnd, GA_ROOT));
                 for f in files {
                     p.actions.borrow_mut().upload(f, d.clone());
                 }
@@ -568,7 +802,7 @@ unsafe fn command(p: &Panel, id: i32, code: u32) {
         ID_UPLOAD_FOLDER => {
             let dest = current_path(p);
             if let Some(d) = dest {
-                if let Some(f) = pick_folder(hwnd) {
+                if let Some(f) = pick_folder(GetAncestor(hwnd, GA_ROOT)) {
                     p.actions.borrow_mut().upload(f, d);
                 }
             } else {
@@ -582,17 +816,11 @@ unsafe fn command(p: &Panel, id: i32, code: u32) {
                 set_status(p, "먼저 다운로드 저장 위치를 선택하세요.");
                 return;
             }
-            if let Some(e) = selected_entry(p) {
-                if e.file || e.dir {
-                    p.actions.borrow_mut().download(e.path, dest);
-                } else {
-                    set_status(p, "일반 파일 또는 폴더를 선택하세요");
-                }
-            }
+            download_batch(p, selected_entries(p), dest);
         }
         ID_CHOOSE_DEST => {
             let previous = p.dest.borrow().clone();
-            if let Some(f) = pick_folder_at(hwnd, Some(&previous)) {
+            if let Some(f) = pick_folder_at(GetAncestor(hwnd, GA_ROOT), Some(&previous)) {
                 match save_download_folder(&f) {
                     Ok(()) => {
                         *p.dest.borrow_mut() = f.clone();
@@ -602,68 +830,98 @@ unsafe fn command(p: &Panel, id: i32, code: u32) {
                 }
             }
         }
-        ID_FAV_TOGGLE => {
-            if let Some(cur) = current_path(p) {
-                let profile = p.profile.clone();
-                let store = p.store.clone();
-                match toggle_favorite(&store, &profile, &cur) {
-                    Ok(()) => refresh_all_favorites(),
-                    Err(e) => append_history(p, &format!("즐겨찾기 오류: {}", e)),
-                }
-            }
-        }
-        ID_FAV_COMBO => {
-            if code == CBN_SELENDOK {
-                let combo = get(hwnd, ID_FAV_COMBO);
-                let idx = SendMessageW(combo, CB_GETCURSEL, 0, 0) as i32;
-                if idx >= 0 {
-                    let favs = p.favs.borrow().clone();
-                    if let Some(f) = favs.get(idx as usize) {
-                        EnableWindow(get(hwnd, ID_FAV_REMOVE), 1);
-                        start_list(p, f.clone());
-                    }
-                }
-            }
-        }
-        ID_FAV_REMOVE => {
-            let idx = SendMessageW(get(hwnd, ID_FAV_COMBO), CB_GETCURSEL, 0, 0);
-            let selected = usize::try_from(idx)
-                .ok()
-                .and_then(|i| p.favs.borrow().get(i).cloned());
-            if let Some(f) = selected {
-                match remove_favorite(&p.store, &p.profile, &f) {
-                    Ok(()) => refresh_all_favorites(),
-                    Err(err) => set_status(p, &format!("즐겨찾기 삭제 실패 · {err}")),
-                }
-            }
-        }
-        ID_LIST => {
-            if code == LBN_DBLCLK {
-                if let Some(e) = selected_entry(p) {
-                    if e.dir {
-                        start_list(p, e.path);
-                    }
-                }
-            }
+        ID_FOLLOW => {
+            let checked =
+                SendMessageW(get(hwnd, ID_FOLLOW), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+            let (_, path) = crate::terminal_follow(p.owner, Some(checked));
+            p.directory_watch
+                .replace(directory::DirectoryWatch::default());
+            p.pending_follow.replace(path);
+            poll_directory(p);
         }
         _ => {}
     }
 }
 
-unsafe fn refresh_all_favorites() {
-    let panels: Vec<_> = PANELS.with(|m| m.borrow().values().cloned().collect());
-    for panel in panels {
-        load_favorites(&panel);
+unsafe fn find_panel(hwnd: HWND) -> Option<Rc<Panel>> {
+    PANELS.with(|panels| panels.borrow().get(&(hwnd as usize)).cloned())
+}
+
+unsafe fn open_directory(p: &Panel, entry: Option<harbor_ssh_transport::RemoteEntry>) {
+    if let Some(entry) = entry.filter(|entry| entry.dir && !p.pending.get()) {
+        start_list(p, entry.path);
     }
 }
-unsafe fn find_panel(hwnd: HWND) -> Option<Rc<Panel>> {
-    let key = hwnd as usize;
-    PANELS.with(|m| m.borrow().get(&key).cloned())
+
+unsafe fn row_entry(p: &Panel, list: HWND, row: i32) -> Option<harbor_ssh_transport::RemoteEntry> {
+    let index = table::entry_at(list, row)?;
+    p.remote.borrow().as_ref()?.entries.get(index).cloned()
+}
+
+unsafe fn table_notice(p: &Panel, here: HWND, lp: LPARAM) -> LRESULT {
+    let hdr = &*(lp as *const NMHDR);
+    let list = hdr.hwndFrom;
+    if hdr.code == NM_CUSTOMDRAW {
+        return table::draw(&*(lp as *const NMLVCUSTOMDRAW));
+    }
+    if p.pending.get() || p.table_busy.get() {
+        return 0;
+    }
+    match hdr.code {
+        LVN_COLUMNCLICK => {
+            let clicked = (*(lp as *const NMLISTVIEW)).iSubItem;
+            if let Some(sort) = p.sort.get().clicked(clicked) {
+                let selected = selected_paths(p);
+                p.sort.set(sort);
+                rebuild_table(p, &selected);
+            }
+        }
+        LVN_ITEMCHANGED => update_download(p),
+        NM_DBLCLK => {
+            let row = (*(lp as *const NMITEMACTIVATE)).iItem;
+            open_directory(p, row_entry(p, list, row));
+        }
+        NM_RCLICK => {
+            menu::right_click(here, list, (*(lp as *const NMITEMACTIVATE)).ptAction);
+            return 1;
+        }
+        LVN_BEGINDRAG => {
+            let row = (*(lp as *const NMLISTVIEW)).iItem;
+            if let Some(entry) = row_entry(p, list, row).filter(|entry| entry.file || entry.dir) {
+                p.drag_entry.replace(Some(entry));
+                PostMessageW(here, BEGIN_DRAG, 0, 0);
+            }
+        }
+        _ => {}
+    }
+    0
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     match msg {
         WM_CREATE => 0,
+        WM_DRAWITEM if wp as i32 == ID_HISTORY && lp != 0 => {
+            crate::theme::draw_text_row(lp);
+            1
+        }
+        WM_NOTIFY if wp as i32 == ID_LIST && lp != 0 => {
+            find_panel(hwnd).map_or(0, |p| table_notice(&p, hwnd, lp))
+        }
+        WM_CONTEXTMENU if wp as HWND == get(hwnd, ID_LIST) => {
+            menu::context(hwnd, wp as HWND, message_point(lp));
+            0
+        }
+        BEGIN_DRAG => {
+            if let Some(p) = find_panel(hwnd) {
+                let entry = p.drag_entry.take();
+                if let Some(entry) =
+                    entry.filter(|_| !p.pending.get() && GetAsyncKeyState(VK_LBUTTON as i32) < 0)
+                {
+                    drag_selected(&p, entry);
+                }
+            }
+            0
+        }
         WM_GETMINMAXINFO => {
             if lp != 0 {
                 let m = &mut *(lp as *mut MINMAXINFO);
@@ -675,30 +933,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isize) ->
         }
         WM_SIZE => {
             if let Some(p) = find_panel(hwnd) {
-                layout(p.hwnd);
-            }
-            0
-        }
-        WM_ENTERSIZEMOVE => {
-            if let Some(p) = find_panel(hwnd) {
-                p.sizing.set(false);
-                p.resize_start.set(Some(client_width(hwnd)));
-            }
-            0
-        }
-        WM_SIZING => {
-            if let Some(p) = find_panel(hwnd) {
-                p.sizing.set(true);
-            }
-            DefWindowProcW(hwnd, msg, wp, lp)
-        }
-        WM_EXITSIZEMOVE => {
-            if let Some(p) = find_panel(hwnd) {
-                let w = client_width(hwnd);
-                if p.resize_start.take().is_some_and(|start| start != w) && p.sizing.replace(false)
-                {
-                    crate::workspace::note_file_width(p.owner, w);
-                }
+                layout(&p);
             }
             0
         }
@@ -712,13 +947,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isize) ->
         }
         WM_TIMER if wp == TIMER_ID => {
             if let Some(p) = find_panel(hwnd) {
-                let visible = IsWindowVisible(hwnd) != 0;
-                let active = GetActiveWindow();
+                let root = GetAncestor(p.owner, GA_ROOT);
+                let interested = if p.docked {
+                    p.active.get() && IsIconic(root) == 0 && IsWindowVisible(root) != 0
+                } else {
+                    IsWindowVisible(hwnd) != 0
+                };
                 poll_events(&p);
-                if visible && (active == hwnd || active == GetAncestor(p.owner, GA_ROOT)) {
+                poll_directory(&p);
+                let active = GetActiveWindow();
+                if interested && (active == hwnd || active == root) {
                     p.actions.borrow_mut().metrics();
                 }
-                if !visible && !p.actions.borrow().has_transfers() {
+                if !(if p.docked { p.active.get() } else { interested })
+                    && !p.actions.borrow().has_transfers()
+                {
                     KillTimer(hwnd, TIMER_ID);
                 }
             }
@@ -728,17 +971,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isize) ->
             ShowWindow(hwnd, SW_HIDE);
             if let Some(p) = find_panel(hwnd) {
                 p.expanded.set(false);
-                SetActiveWindow(GetAncestor(p.owner, GA_ROOT));
+                if p.docked {
+                    SetFocus(p.owner);
+                    workspace_notice(&p, crate::workspace::PANE_SERVICES_CHANGED);
+                } else {
+                    SetActiveWindow(GetAncestor(p.owner, GA_ROOT));
+                }
             }
             0
         }
         WM_NCDESTROY => {
             let key = hwnd as usize;
             let taken = PANELS.with(|m| m.borrow_mut().remove(&key));
-            if let Some(p) = taken {
+            if taken.is_some() {
                 KillTimer(hwnd, TIMER_ID);
-                let f = p.font;
-                DeleteObject(f);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
@@ -746,7 +992,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isize) ->
     }
 }
 
+fn message_point(lp: LPARAM) -> POINT {
+    POINT {
+        x: lp as i16 as i32,
+        y: (lp >> 16) as i16 as i32,
+    }
+}
+
 unsafe fn ensure_class() -> bool {
+    if !table::init() {
+        return false;
+    }
     let cw = wide(CLS);
     let hinst = GetModuleHandleW(std::ptr::null());
     let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -768,46 +1024,44 @@ unsafe fn build_panel(
     owner: HWND,
     services: harbor_ssh_transport::SessionServices,
     runtime: tokio::runtime::Handle,
-    profile: &str,
-    store: std::sync::Arc<harbor_profile_store::HarborStore>,
+    docked: bool,
 ) -> Rc<Panel> {
-    let mut lf: LOGFONTW = std::mem::zeroed();
-    lf.lfHeight = -12;
-    lf.lfWeight = FW_NORMAL as i32;
-    let name = wide("Malgun Gothic");
-    for (i, c) in name.iter().enumerate().take(31) {
-        lf.lfFaceName[i] = *c;
-    }
-    let font = CreateFontIndirectW(&lf);
+    let font = crate::fonts::ui_font();
     let actions = Actions::new(services, runtime);
     let panel = Rc::new(Panel {
         hwnd,
         owner,
-        profile: profile.to_string(),
-        store,
         actions: RefCell::new(actions),
         remote: RefCell::new(None),
         requested_path: RefCell::new(".".to_string()),
         pending: Cell::new(false),
-        resize_start: Default::default(),
-        sizing: Default::default(),
+        sort: Cell::new(Sort::default()),
+        table_width: Cell::new(0),
+        table_busy: Cell::new(false),
+        selection_before_reload: Default::default(),
+        drag_entry: Default::default(),
+        docked,
+        metrics_here: Cell::new(true),
         history_indices: Default::default(),
         expanded: Cell::new(true),
-        active: Cell::new(true),
-        favs: RefCell::new(Vec::new()),
+        active: Cell::new(!docked),
+        pending_follow: RefCell::default(),
+        directory_watch: RefCell::default(),
         font,
         dest: RefCell::new(PathBuf::new()),
     });
     PANELS.with(|m| m.borrow_mut().insert(hwnd as usize, panel.clone()));
     create_children(&panel);
+    set_text(hwnd, ID_METRICS, panel.actions.borrow().monitoring_label());
+    update_navigation(&panel);
     if let Err(error) = services_drag::attach(get(hwnd, ID_LIST)) {
-        append_history(
-            &panel,
-            &format!("파일 드래그를 시작할 수 없습니다. {error}"),
-        );
+        let message = format!("파일 드래그를 시작할 수 없습니다. {error}");
+        set_text(hwnd, ID_TRANSFER_STATUS, &message);
+        append_history(&panel, &message);
     }
-    layout(hwnd);
-    load_favorites(&panel);
+    layout(&panel);
+    let (following, _) = crate::terminal_follow(owner, None);
+    SendMessageW(get(hwnd, ID_FOLLOW), BM_SETCHECK, usize::from(following), 0);
     refresh_dest(&panel);
     SetTimer(hwnd, TIMER_ID, 130, None);
     panel
@@ -821,17 +1075,21 @@ pub unsafe fn open(
     owner: HWND,
     services: harbor_ssh_transport::SessionServices,
     runtime: tokio::runtime::Handle,
-    profile_id: &str,
-    store: std::sync::Arc<harbor_profile_store::HarborStore>,
 ) {
-    if let Some(p) = panel_window(owner, services, runtime, profile_id, store) {
+    if let Some(p) = panel_window(owner, services, runtime) {
         p.expanded.set(true);
         p.active.set(true);
-        ShowWindow(p.hwnd, SW_SHOWNORMAL);
-        SetForegroundWindow(p.hwnd);
-        SetFocus(get(p.hwnd, ID_PATH));
+        if p.docked {
+            workspace_notice(&p, crate::workspace::PANE_SERVICES_CHANGED);
+        } else {
+            ShowWindow(p.hwnd, SW_SHOWNORMAL);
+            SetForegroundWindow(p.hwnd);
+            SetFocus(get(p.hwnd, ID_PATH));
+        }
         if p.remote.borrow().is_none() {
-            let dir = p.requested_path.borrow().clone();
+            let dir = crate::terminal_follow(owner, None)
+                .1
+                .unwrap_or_else(|| p.requested_path.borrow().clone());
             start_list(&p, dir);
         }
     }
@@ -845,21 +1103,25 @@ pub unsafe fn open_restored(
     owner: HWND,
     services: harbor_ssh_transport::SessionServices,
     runtime: tokio::runtime::Handle,
-    profile_id: &str,
-    store: std::sync::Arc<harbor_profile_store::HarborStore>,
     dir: &str,
 ) {
-    if let Some(p) = panel_window(owner, services, runtime, profile_id, store) {
+    if let Some(p) = panel_window(owner, services, runtime) {
         start_list(
             &p,
-            if dir.is_empty() {
-                ".".into()
-            } else {
-                dir.to_owned()
-            },
+            crate::terminal_follow(owner, None).1.unwrap_or_else(|| {
+                if dir.is_empty() {
+                    ".".into()
+                } else {
+                    dir.to_owned()
+                }
+            }),
         );
         p.expanded.set(true);
-        set_active(owner, IsWindowVisible(owner) != 0);
+        if p.docked {
+            workspace_notice(&p, crate::workspace::PANE_SERVICES_CHANGED);
+        } else {
+            set_active(owner, IsWindowVisible(owner) != 0, None, true);
+        }
     }
 }
 
@@ -867,8 +1129,6 @@ unsafe fn panel_window(
     owner: HWND,
     services: harbor_ssh_transport::SessionServices,
     runtime: tokio::runtime::Handle,
-    profile_id: &str,
-    store: std::sync::Arc<harbor_profile_store::HarborStore>,
 ) -> Option<Rc<Panel>> {
     if !ensure_class() {
         return None;
@@ -878,7 +1138,6 @@ unsafe fn panel_window(
         if IsWindow(p.hwnd) != 0 {
             SetTimer(p.hwnd, TIMER_ID, 130, None);
             reowner(owner);
-            load_favorites(&p);
             refresh_dest(&p);
             return Some(p);
         }
@@ -886,17 +1145,19 @@ unsafe fn panel_window(
     let cw = wide(CLS);
     let tw = wide(TITLE);
     let hinst = GetModuleHandleW(std::ptr::null());
-    let (width, height) = match crate::workspace::file_width(owner) {
-        Some(v) => outer_size(owner, v.clamp(220, 4096), 560),
-        None => (920, 600),
+    let docked = crate::workspace::file_width(owner).is_some();
+    let (style, x, y, width, height) = if docked {
+        (WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0)
+    } else {
+        (STYLE, CW_USEDEFAULT, CW_USEDEFAULT, 920, 600)
     };
     let hwnd = CreateWindowExW(
         EXSTYLE,
         cw.as_ptr(),
         tw.as_ptr(),
-        STYLE,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
+        style,
+        x,
+        y,
         width,
         height,
         GetAncestor(owner, GA_ROOT),
@@ -907,13 +1168,37 @@ unsafe fn panel_window(
     if hwnd.is_null() {
         return None;
     }
-    Some(build_panel(
-        hwnd, owner, services, runtime, profile_id, store,
-    ))
+    crate::theme::window(hwnd);
+    Some(build_panel(hwnd, owner, services, runtime, docked))
 }
 
 fn for_owner(owner: HWND) -> Option<Rc<Panel>> {
     PANELS.with(|m| m.borrow().values().find(|p| p.owner == owner).cloned())
+}
+
+unsafe fn workspace_notice(p: &Panel, command: u16) {
+    PostMessageW(
+        GetAncestor(p.owner, GA_ROOT),
+        WM_COMMAND,
+        command as WPARAM,
+        p.owner as LPARAM,
+    );
+}
+
+pub fn is_expanded(owner: HWND) -> bool {
+    for_owner(owner).is_some_and(|p| p.expanded.get())
+}
+
+pub unsafe fn metrics_label(owner: HWND) -> Option<String> {
+    for_owner(owner).map(|p| text_of(p.hwnd, ID_METRICS))
+}
+
+pub unsafe fn monitoring_changed(owner: HWND) {
+    if let Some(p) = for_owner(owner) {
+        let mut actions = p.actions.borrow_mut();
+        actions.reset_monitoring();
+        set_text(p.hwnd, ID_METRICS, actions.monitoring_label());
+    }
 }
 
 pub(super) unsafe fn drop_paths(hwnd: HWND, paths: Vec<PathBuf>) {
@@ -937,30 +1222,15 @@ pub(super) unsafe fn drop_paths(hwnd: HWND, paths: Vec<PathBuf>) {
     }
 }
 
-pub(super) unsafe fn drag_selected(hwnd: HWND, index: usize) {
-    let Some(p) = find_panel(hwnd) else {
-        return;
-    };
-    let entry = p
-        .remote
-        .borrow()
-        .as_ref()
-        .and_then(|l| l.entries.get(index))
-        .cloned();
-    let Some(entry) = entry else {
-        return;
-    };
-    if !entry.dir && !entry.file {
-        set_status(&p, "일반 파일 또는 폴더를 선택하세요.");
-        return;
-    }
+unsafe fn drag_selected(p: &Rc<Panel>, entry: harbor_ssh_transport::RemoteEntry) {
+    let hwnd = p.hwnd;
     let id = p.actions.borrow_mut().alloc_id();
     let start = format!("다운로드 · {} · 드래그 중", entry.name);
-    history_row(&p, Some(id), &start);
+    history_row(p, Some(id), &start);
     set_text(p.hwnd, ID_TRANSFER_STATUS, &start);
     let (services, runtime) = p.actions.borrow().session();
     let result = crate::shell_drag::begin(hwnd, services, runtime, entry.path);
-    if !find_panel(hwnd).is_some_and(|live| Rc::ptr_eq(&live, &p)) {
+    if !find_panel(hwnd).is_some_and(|live| Rc::ptr_eq(&live, p)) {
         return;
     }
     let detail = match result {
@@ -973,7 +1243,7 @@ pub(super) unsafe fn drag_selected(hwnd: HWND, index: usize) {
     };
     let message = format!("다운로드 · {} · {detail}", entry.name);
     set_text(p.hwnd, ID_TRANSFER_STATUS, &message);
-    history_row(&p, Some(id), &message);
+    history_row(p, Some(id), &message);
 }
 
 /// # Safety
@@ -981,7 +1251,10 @@ pub(super) unsafe fn drag_selected(hwnd: HWND, index: usize) {
 pub unsafe fn reowner(owner: HWND) {
     if let Some(p) = for_owner(owner) {
         let top = GetAncestor(owner, GA_ROOT);
-        if !top.is_null() && GetWindow(p.hwnd, GW_OWNER) != top {
+        if p.docked && !top.is_null() && GetParent(p.hwnd) != top {
+            ShowWindow(p.hwnd, SW_HIDE);
+            SetParent(p.hwnd, top);
+        } else if !p.docked && !top.is_null() && GetWindow(p.hwnd, GW_OWNER) != top {
             SetWindowLongPtrW(p.hwnd, GWLP_HWNDPARENT, top as isize);
         }
     }
@@ -1003,7 +1276,11 @@ pub unsafe fn restore(owner: HWND, dir: &str, folded: bool) {
             start_list(&p, dir.to_owned());
         }
         p.expanded.set(!folded);
-        set_active(owner, p.active.get());
+        if p.docked {
+            workspace_notice(&p, crate::workspace::PANE_SERVICES_CHANGED);
+        } else {
+            set_active(owner, p.active.get(), None, true);
+        }
     }
 }
 
@@ -1011,15 +1288,32 @@ pub unsafe fn restore(owner: HWND, dir: &str, folded: bool) {
 ///
 /// # Safety
 /// Call on the terminal's UI thread when tab visibility changes.
-pub unsafe fn set_active(owner: HWND, active: bool) {
+pub unsafe fn set_active(owner: HWND, active: bool, bounds: Option<RECT>, metrics_here: bool) {
     if let Some(p) = for_owner(owner) {
         p.active.set(active);
-        let show = active && p.expanded.get();
+        if let Some(rect) = bounds.filter(|_| p.docked && active) {
+            let changed = p.metrics_here.replace(metrics_here) != metrics_here;
+            MoveWindow(
+                p.hwnd,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                1,
+            );
+            if changed {
+                layout(&p);
+            }
+        }
+        if active {
+            SetTimer(p.hwnd, TIMER_ID, 130, None);
+            apply_follow(&p);
+        }
+        let show = active && p.expanded.get() && (!p.docked || bounds.is_some());
         if show == (IsWindowVisible(p.hwnd) != 0) {
             return;
         }
         if show {
-            SetTimer(p.hwnd, TIMER_ID, 130, None);
             ShowWindow(p.hwnd, SW_SHOWNOACTIVATE);
         } else {
             ShowWindow(p.hwnd, SW_HIDE);
@@ -1031,6 +1325,9 @@ pub unsafe fn set_active(owner: HWND, active: bool) {
 /// Call on the thread that created the terminal and its tools.
 pub unsafe fn close(owner: HWND) {
     if let Some(p) = for_owner(owner) {
+        if p.docked {
+            workspace_notice(&p, crate::workspace::PANE_SERVICES_CHANGED);
+        }
         DestroyWindow(p.hwnd);
     }
 }
@@ -1038,9 +1335,15 @@ pub unsafe fn close(owner: HWND) {
 /// # Safety
 /// Pass an unmodified message obtained from this UI thread's Win32 message queue.
 pub unsafe fn translate(msg: &MSG) -> bool {
-    let hwnd = GetAncestor(msg.hwnd, GA_ROOT);
-    let Some(p) = find_panel(hwnd) else {
-        return false;
+    let mut hwnd = msg.hwnd;
+    let p = loop {
+        if hwnd.is_null() {
+            return false;
+        }
+        if let Some(panel) = find_panel(hwnd) {
+            break panel;
+        }
+        hwnd = GetAncestor(hwnd, GA_PARENT);
     };
     if msg.message == WM_KEYDOWN {
         match msg.wParam as u16 {
@@ -1049,7 +1352,7 @@ pub unsafe fn translate(msg: &MSG) -> bool {
                 return true;
             }
             VK_RETURN if msg.hwnd == get(hwnd, ID_LIST) => {
-                command(&p, ID_LIST, LBN_DBLCLK);
+                open_directory(&p, selected_entry(&p));
                 return true;
             }
             VK_ESCAPE => {

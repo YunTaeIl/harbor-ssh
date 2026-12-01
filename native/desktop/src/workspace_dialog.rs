@@ -5,11 +5,12 @@ use std::rc::Rc;
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, COLOR_BTNFACE, HBRUSH, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    DrawTextW, FillRect, GetMonitorInfoW, GetSysColorBrush, MonitorFromWindow, SelectObject,
+    SetBkMode, SetTextColor, COLOR_3DSHADOW, COLOR_BTNFACE, DT_END_ELLIPSIS, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETLIMITTEXT, ODS_FOCUS, ODS_SELECTED};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
@@ -22,7 +23,6 @@ pub const COMMAND: u16 = 4310;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Quick,
-    Broadcast,
     Presets,
     Move,
 }
@@ -30,13 +30,15 @@ pub enum Kind {
 pub struct Entry {
     pub id: usize,
     pub label: String,
+    pub description: String,
 }
 
 pub enum Action {
     Quick(usize),
-    Broadcast(Vec<usize>, String),
     RestorePreset(usize),
-    SavePreset(String),
+    SavePreset,
+    EditPreset(usize),
+    Shortcut(usize),
     Move(usize),
     DeletePreset(usize),
 }
@@ -59,6 +61,8 @@ const PRIMARY_ID: i32 = 5203;
 const SAVE_ID: i32 = 5204;
 const DELETE_ID: i32 = 5205;
 const CANCEL_ID: i32 = 5206;
+const SHORTCUT_ID: i32 = 5207;
+const EDIT_PRESET_ID: i32 = 5208;
 
 fn current(hwnd: HWND) -> Option<Rc<Dialog>> {
     DIALOG.with(|state| {
@@ -100,6 +104,12 @@ unsafe fn control(
         ));
     }
     SendMessageW(hwnd, WM_SETFONT, crate::fonts::ui_font() as WPARAM, 1);
+    if exstyle & WS_EX_CLIENTEDGE != 0 {
+        crate::theme::field(hwnd);
+    }
+    if id == EDIT_ID {
+        crate::theme::center_edit(hwnd);
+    }
     Ok(hwnd)
 }
 
@@ -123,19 +133,23 @@ unsafe fn refresh_list(hwnd: HWND, kind: Kind, entries: &[Entry], filter: &str) 
     let nonempty = SendMessageW(list, LB_GETCOUNT, 0, 0) > 0;
     EnableWindow(GetDlgItem(hwnd, PRIMARY_ID), i32::from(nonempty));
     if kind == Kind::Presets {
-        EnableWindow(GetDlgItem(hwnd, DELETE_ID), i32::from(nonempty));
+        for id in [DELETE_ID, SHORTCUT_ID, EDIT_PRESET_ID] {
+            EnableWindow(GetDlgItem(hwnd, id), i32::from(nonempty));
+        }
     }
-    if nonempty && kind != Kind::Broadcast {
+    if nonempty {
         SendMessageW(list, LB_SETCURSEL, 0, 0);
     }
 }
 
 unsafe fn create_controls(hwnd: HWND, kind: Kind, entries: &[Entry]) -> Result<(), String> {
+    if kind == Kind::Presets {
+        return create_preset_controls(hwnd, entries);
+    }
     let label = match kind {
         Kind::Quick => "세션 이름, 사용자 또는 호스트",
-        Kind::Broadcast => "명령 한 줄을 입력하고 Ctrl 또는 Shift로 대상 탭을 선택하세요.",
-        Kind::Presets => "저장할 프리셋 이름",
         Kind::Move => "탭을 옮길 작업공간",
+        Kind::Presets => unreachable!(),
     };
     control(hwnd, w!("STATIC"), label, 0, 0, 0, [12, 11, 440, 22])?;
     let list_y = if kind == Kind::Move { 35 } else { 67 };
@@ -149,65 +163,34 @@ unsafe fn create_controls(hwnd: HWND, kind: Kind, entries: &[Entry]) -> Result<(
             EDIT_ID,
             [12, 33, 434, 26],
         )?;
-        SendMessageW(
-            edit,
-            EM_SETLIMITTEXT,
-            if kind == Kind::Presets { 256 } else { 8192 },
-            0,
-        );
+        SendMessageW(edit, EM_SETLIMITTEXT, 8192, 0);
     }
-    let list_flags = LBS_NOTIFY
-        | LBS_NOINTEGRALHEIGHT
-        | if kind == Kind::Broadcast {
-            LBS_EXTENDEDSEL
-        } else {
-            0
-        };
-    control(
+    let list_flags = LBS_NOTIFY | LBS_NOINTEGRALHEIGHT;
+    let list = control(
         hwnd,
         w!("LISTBOX"),
         "",
-        WS_TABSTOP | WS_VSCROLL | list_flags as u32,
+        WS_TABSTOP | WS_VSCROLL | list_flags as u32 | crate::theme::TEXT_LIST,
         WS_EX_CLIENTEDGE,
         LIST_ID,
         [12, list_y, 434, 345 - list_y],
     )?;
+    crate::theme::text_list(list);
     let primary = match kind {
         Kind::Quick => "선택",
-        Kind::Broadcast => "전송",
-        Kind::Presets => "열기",
         Kind::Move => "이동",
+        Kind::Presets => unreachable!(),
     };
     let push = WS_TABSTOP | BS_PUSHBUTTON as u32;
     control(
         hwnd,
         w!("BUTTON"),
         primary,
-        push,
+        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
         0,
         PRIMARY_ID,
         [12, 355, 94, 28],
     )?;
-    if kind == Kind::Presets {
-        control(
-            hwnd,
-            w!("BUTTON"),
-            "저장",
-            push,
-            0,
-            SAVE_ID,
-            [113, 355, 94, 28],
-        )?;
-        control(
-            hwnd,
-            w!("BUTTON"),
-            "삭제",
-            push,
-            0,
-            DELETE_ID,
-            [214, 355, 94, 28],
-        )?;
-    }
     control(
         hwnd,
         w!("BUTTON"),
@@ -219,6 +202,171 @@ unsafe fn create_controls(hwnd: HWND, kind: Kind, entries: &[Entry]) -> Result<(
     )?;
     refresh_list(hwnd, kind, entries, "");
     Ok(())
+}
+
+unsafe fn create_preset_controls(hwnd: HWND, entries: &[Entry]) -> Result<(), String> {
+    let scale = |v| crate::services_ui::from_dip(hwnd, v);
+    let mut bounds = RECT::default();
+    GetClientRect(hwnd, &mut bounds);
+    let w = crate::services_ui::to_dip(hwnd, bounds.right);
+    let h = crate::services_ui::to_dip(hwnd, bounds.bottom);
+    let pad = 16;
+    let title = control(
+        hwnd,
+        w!("STATIC"),
+        "저장된 프리셋",
+        0x0200,
+        0,
+        0,
+        [pad, 12, w - 222, 36].map(scale),
+    )?;
+    SendMessageW(
+        title,
+        WM_SETFONT,
+        crate::fonts::preset_font(true) as WPARAM,
+        1,
+    );
+    control(
+        hwnd,
+        w!("BUTTON"),
+        "현재 작업공간 저장",
+        WS_TABSTOP,
+        0,
+        SAVE_ID,
+        [w - pad - 161, 14, 161, 32].map(scale),
+    )?;
+    let list = control(
+        hwnd,
+        w!("LISTBOX"),
+        "",
+        WS_TABSTOP
+            | WS_VSCROLL
+            | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32
+            | crate::theme::TEXT_LIST,
+        WS_EX_CLIENTEDGE,
+        LIST_ID,
+        [pad, 56, w - 2 * pad, h - 115].map(scale),
+    )?;
+    crate::theme::scrollbars(list);
+    SendMessageW(list, LB_SETITEMHEIGHT, 0, scale(76) as LPARAM);
+    if entries.is_empty() {
+        control(
+            hwnd,
+            w!("STATIC"),
+            "저장된 프리셋이 없습니다.",
+            0x0200,
+            0,
+            0,
+            [pad + 14, 66, w - 60, 30].map(scale),
+        )?;
+    }
+    for (id, label, x, width, style) in [
+        (PRIMARY_ID, "열기", pad, 74, BS_DEFPUSHBUTTON),
+        (
+            SHORTCUT_ID,
+            "바로가기 만들기…",
+            pad + 82,
+            143,
+            BS_PUSHBUTTON,
+        ),
+        (
+            EDIT_PRESET_ID,
+            "이름·설명 편집",
+            pad + 233,
+            122,
+            BS_PUSHBUTTON,
+        ),
+        (DELETE_ID, "삭제", pad + 363, 70, BS_PUSHBUTTON),
+        (CANCEL_ID, "닫기", w - pad - 74, 74, BS_PUSHBUTTON),
+    ] {
+        control(
+            hwnd,
+            w!("BUTTON"),
+            label,
+            WS_TABSTOP | style as u32,
+            0,
+            id,
+            [x, h - 45, width, 30].map(scale),
+        )?;
+    }
+    refresh_list(hwnd, Kind::Presets, entries, "");
+    Ok(())
+}
+
+unsafe fn draw_preset_row(hwnd: HWND, draw: &DRAWITEMSTRUCT, entries: &[Entry]) {
+    let selected = draw.itemState & ODS_SELECTED != 0;
+    let dc = draw.hDC;
+    let foreground = crate::theme::row_background(dc, &draw.rcItem, selected);
+    if draw.itemID == u32::MAX {
+        return;
+    }
+    let Some(entry) = entries.get(draw.itemData) else {
+        return;
+    };
+    let scale = |v| crate::services_ui::from_dip(hwnd, v);
+    let color = SetTextColor(dc, foreground);
+    let mode = SetBkMode(dc, TRANSPARENT as i32);
+    let row = draw.rcItem;
+    let mut name = RECT {
+        left: row.left + scale(14),
+        right: row.right - scale(14),
+        top: row.top + scale(8),
+        bottom: row.top + scale(34),
+    };
+    if entry.description.is_empty() {
+        name.top = row.top;
+        name.bottom = row.bottom;
+    }
+    let font = SelectObject(dc, crate::fonts::preset_font(true));
+    DrawTextW(
+        dc,
+        wide(&entry.label).as_ptr(),
+        -1,
+        &mut name,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    if !entry.description.is_empty() {
+        let description_color = if crate::theme::enabled() && !selected {
+            crate::theme::MUTED
+        } else {
+            foreground
+        };
+        SetTextColor(dc, description_color);
+        SelectObject(dc, crate::fonts::preset_font(false));
+        for (line, text) in entry.description.lines().take(2).enumerate() {
+            let top = row.top + scale(35 + line as i32 * 17);
+            let mut description = RECT {
+                top,
+                bottom: top + scale(17),
+                ..name
+            };
+            DrawTextW(
+                dc,
+                wide(text).as_ptr(),
+                -1,
+                &mut description,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+    }
+    let divider = RECT {
+        top: row.bottom - 1,
+        ..row
+    };
+    if !selected {
+        let brush = if crate::theme::enabled() {
+            crate::theme::brush(crate::theme::LINE)
+        } else {
+            GetSysColorBrush(COLOR_3DSHADOW)
+        };
+        FillRect(dc, &divider, brush);
+    }
+    SetTextColor(dc, color);
+    SetBkMode(dc, mode);
+    SelectObject(dc, font);
+    if draw.itemState & ODS_FOCUS != 0 {
+        crate::theme::row_focus(dc, &row);
+    }
 }
 
 unsafe fn get_text(hwnd: HWND) -> String {
@@ -234,26 +382,6 @@ unsafe fn get_text(hwnd: HWND) -> String {
 unsafe fn selected_id(list: HWND) -> Option<usize> {
     let row = usize::try_from(SendMessageW(list, LB_GETCURSEL, 0, 0)).ok()?;
     usize::try_from(SendMessageW(list, LB_GETITEMDATA, row, 0)).ok()
-}
-
-unsafe fn selected_ids(list: HWND) -> Vec<usize> {
-    let count = SendMessageW(list, LB_GETSELCOUNT, 0, 0);
-    if count <= 0 {
-        return Vec::new();
-    }
-    let mut rows = vec![0i32; count as usize];
-    let used = SendMessageW(
-        list,
-        LB_GETSELITEMS,
-        rows.len(),
-        rows.as_mut_ptr() as LPARAM,
-    );
-    rows.iter()
-        .take(used.max(0) as usize)
-        .filter_map(|row| {
-            usize::try_from(SendMessageW(list, LB_GETITEMDATA, *row as WPARAM, 0)).ok()
-        })
-        .collect()
 }
 
 unsafe fn complete(dlg: &Dialog, action: Action) {
@@ -277,30 +405,16 @@ unsafe fn handle_command(dlg: &Dialog, id: i32, code: u32) {
             refresh_list(hwnd, dlg.kind, &dlg.entries, &get_text(edit));
             None
         }
-        (LIST_ID, kind) if code == LBN_DBLCLK && kind != Kind::Broadcast => {
+        (LIST_ID, _) if code == LBN_DBLCLK => {
             handle_command(dlg, PRIMARY_ID, 0);
             None
         }
         (PRIMARY_ID, Kind::Quick) => selected_id(list).map(Action::Quick),
         (PRIMARY_ID, Kind::Move) => selected_id(list).map(Action::Move),
         (PRIMARY_ID, Kind::Presets) => selected_id(list).map(Action::RestorePreset),
-        (PRIMARY_ID, Kind::Broadcast) => {
-            let ids = selected_ids(list);
-            let text = get_text(edit);
-            if ids.is_empty() || text.trim().is_empty() {
-                super::notify(hwnd, "명령 한 줄을 입력하고 전송할 탭을 선택하세요.");
-                return;
-            }
-            Some(Action::Broadcast(ids, text))
-        }
-        (SAVE_ID, Kind::Presets) => {
-            let name = get_text(edit);
-            if name.trim().is_empty() {
-                super::notify(hwnd, "프리셋 이름을 입력하세요.");
-                return;
-            }
-            Some(Action::SavePreset(name))
-        }
+        (SAVE_ID, Kind::Presets) => Some(Action::SavePreset),
+        (SHORTCUT_ID, Kind::Presets) => selected_id(list).map(Action::Shortcut),
+        (EDIT_PRESET_ID, Kind::Presets) => selected_id(list).map(Action::EditPreset),
         (DELETE_ID, Kind::Presets) => selected_id(list).map(Action::DeletePreset),
         _ => None,
     };
@@ -311,6 +425,14 @@ unsafe fn handle_command(dlg: &Dialog, id: i32, code: u32) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_DRAWITEM if wparam == LIST_ID as usize && lparam != 0 => {
+            if let Some(dialog) = current(hwnd).filter(|dialog| dialog.kind == Kind::Presets) {
+                draw_preset_row(hwnd, &*(lparam as *const DRAWITEMSTRUCT), &dialog.entries);
+            } else {
+                crate::theme::draw_text_row(lparam);
+            }
+            1
+        }
         WM_COMMAND => {
             if let Some(dlg) = current(hwnd) {
                 handle_command(&dlg, (wparam & 0xffff) as i32, (wparam >> 16) as u32);
@@ -354,7 +476,12 @@ unsafe fn centered(owner: HWND, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-pub unsafe fn open(owner: HWND, kind: Kind, entries: Vec<Entry>) -> Result<(), String> {
+pub unsafe fn open(
+    owner: HWND,
+    kind: Kind,
+    entries: Vec<Entry>,
+    selected: Option<usize>,
+) -> Result<(), String> {
     let instance = GetModuleHandleW(null());
     let class = WNDCLASSW {
         lpfnWndProc: Some(wndproc),
@@ -369,11 +496,17 @@ pub unsafe fn open(owner: HWND, kind: Kind, entries: Vec<Entry>) -> Result<(), S
     }
     let title = match kind {
         Kind::Quick => "빠른 전환",
-        Kind::Broadcast => "동시 명령",
         Kind::Presets => "작업공간 프리셋",
         Kind::Move => "탭 이동",
     };
-    let (width, height) = (480, 425);
+    let (width, height) = if kind == Kind::Presets {
+        (
+            crate::services_ui::from_dip(owner, 672),
+            crate::services_ui::from_dip(owner, 497),
+        )
+    } else {
+        (480, 425)
+    };
     let (x, y) = centered(owner, width, height);
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
@@ -392,6 +525,7 @@ pub unsafe fn open(owner: HWND, kind: Kind, entries: Vec<Entry>) -> Result<(), S
     if hwnd.is_null() {
         return Err("작업공간 대화상자를 열 수 없습니다.".into());
     }
+    crate::theme::window(hwnd);
     let dialog = Rc::new(Dialog {
         hwnd,
         owner,
@@ -403,8 +537,15 @@ pub unsafe fn open(owner: HWND, kind: Kind, entries: Vec<Entry>) -> Result<(), S
         DestroyWindow(hwnd);
         return Err(reason);
     }
+    if let Some(index) = selected.filter(|_| kind == Kind::Presets) {
+        SendMessageW(GetDlgItem(hwnd, LIST_ID), LB_SETCURSEL, index, 0);
+    }
     ShowWindow(hwnd, SW_SHOW);
-    let first = if kind == Kind::Move { LIST_ID } else { EDIT_ID };
+    let first = match kind {
+        Kind::Quick => EDIT_ID,
+        Kind::Presets if dialog.entries.is_empty() => SAVE_ID,
+        _ => LIST_ID,
+    };
     SetFocus(GetDlgItem(hwnd, first));
     Ok(())
 }
@@ -434,8 +575,7 @@ pub unsafe fn translate(msg: &MSG) -> bool {
             }
             VK_RETURN => {
                 let id = match control {
-                    SAVE_ID | DELETE_ID | CANCEL_ID => control,
-                    EDIT_ID if dlg.kind == Kind::Presets => SAVE_ID,
+                    SAVE_ID | DELETE_ID | CANCEL_ID | SHORTCUT_ID | EDIT_PRESET_ID => control,
                     _ => PRIMARY_ID,
                 };
                 handle_command(&dlg, id, 0);

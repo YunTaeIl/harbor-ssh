@@ -1,7 +1,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use harbor_profile_store::HarborStore;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -10,11 +11,14 @@ use super::win;
 
 pub(super) enum Kind {
     Text,
+    Multiline(usize),
     Number,
     Password(Option<&'static str>),
     File,
     Choice(Vec<(String, String)>),
     Check,
+    HostKey,
+    Tunnels(RefCell<String>),
 }
 
 pub(super) struct Field {
@@ -30,6 +34,9 @@ const IDOK_: i32 = 1;
 const IDCANCEL_: i32 = 2;
 const ALT_ID: i32 = 998;
 const STATUS_ID: i32 = 900;
+const KEY_TEXT: i32 = 901;
+const KEY_DELETE: i32 = 902;
+const MULTILINE_EXTRA: i32 = 42;
 
 type Submit<'a> = dyn FnMut(bool, &Values) -> Result<(), String> + 'a;
 
@@ -39,6 +46,13 @@ struct FormData<'a> {
     title: &'a str,
     primary: &'a str,
     alternate: Option<&'a str>,
+    host_key: Option<HostKey<'a>>,
+}
+
+pub(super) struct HostKey<'a> {
+    pub store: &'a HarborStore,
+    pub endpoint: String,
+    pub address: String,
 }
 
 unsafe fn wide(v: &str) -> Vec<u16> {
@@ -58,7 +72,9 @@ unsafe fn set_status(dlg: HWND, msg: &str) {
 
 unsafe fn read_field(dlg: HWND, f: &Field) -> String {
     match &f.kind {
-        Kind::Text | Kind::Number | Kind::Password(_) | Kind::File => win::text(get_ctl(dlg, f.id)),
+        Kind::Text | Kind::Multiline(_) | Kind::Number | Kind::Password(_) | Kind::File => {
+            win::text(get_ctl(dlg, f.id))
+        }
         Kind::Choice(items) => {
             let cb = get_ctl(dlg, f.id);
             let sel = SendMessageW(cb, CB_GETCURSEL, 0, 0);
@@ -76,15 +92,61 @@ unsafe fn read_field(dlg: HWND, f: &Field) -> String {
                 "0".into()
             }
         }
+        Kind::HostKey => String::new(),
+        Kind::Tunnels(value) => value.borrow().clone(),
     }
 }
 
 unsafe fn collect(dlg: HWND, fields: &[Field]) -> Values {
     let mut v = HashMap::new();
     for f in fields {
+        if matches!(f.kind, Kind::HostKey) {
+            continue;
+        }
         v.insert(f.id, read_field(dlg, f));
     }
     v
+}
+
+unsafe fn refresh_host_key(dlg: HWND, key: &HostKey<'_>) {
+    let label = get_ctl(dlg, KEY_TEXT);
+    let delete = get_ctl(dlg, KEY_DELETE);
+    match key.store.host_key(&key.endpoint) {
+        Ok(Some(fingerprint)) => {
+            win::set_text(label, &fingerprint);
+            EnableWindow(delete, 1);
+        }
+        Ok(None) => {
+            win::set_text(label, "저장된 지문 없음");
+            EnableWindow(delete, 0);
+        }
+        Err(error) => {
+            win::set_text(label, "지문 조회 실패");
+            EnableWindow(delete, 0);
+            set_status(dlg, &error.to_string());
+        }
+    }
+}
+
+unsafe fn delete_host_key(dlg: HWND, key: &HostKey<'_>) {
+    let fingerprint = win::text(get_ctl(dlg, KEY_TEXT));
+    let question = format!(
+        "{}\n{}\n\n이 주소를 사용하는 모든 세션의 저장된 지문을 삭제할까요? 다음 연결에서 새 지문을 확인합니다.",
+        key.address, fingerprint
+    );
+    if MessageBoxW(
+        dlg,
+        wide(&question).as_ptr(),
+        wide("저장된 서버 키 삭제").as_ptr(),
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+    ) == IDYES
+    {
+        match key.store.forget_host_key(&key.endpoint, &fingerprint) {
+            Ok(()) => set_status(dlg, "저장된 서버 키를 삭제했습니다."),
+            Err(error) => set_status(dlg, &format!("서버 키 삭제 실패: {error}")),
+        }
+        refresh_host_key(dlg, key);
+    }
 }
 
 unsafe fn refresh_auth(dlg: HWND, fields: &[Field]) {
@@ -140,12 +202,22 @@ unsafe fn init(dlg: HWND, param: isize) {
 
     win::set_text(dlg, data.title);
 
-    let margin = 9i32;
+    let margin = 12i32;
     let label_w = 76i32;
     let input_x = margin + label_w + 4;
-    let input_w = 180i32;
+    let input_w = 201i32;
     let browse_w = 28i32;
-    let pitch = 21i32;
+    let text_w = if data
+        .fields
+        .iter()
+        .any(|field| matches!(field.kind, Kind::Multiline(_)))
+    {
+        input_w + browse_w + 3
+    } else {
+        input_w
+    };
+    let pitch = 23i32;
+    let row_h = 18i32;
     let mut y = margin;
 
     for f in data.fields {
@@ -156,10 +228,20 @@ unsafe fn init(dlg: HWND, param: isize) {
                 lid,
                 "static",
                 &f.label,
-                0,
-                [margin, y + 2, label_w, 14],
+                0x0200, // SS_CENTERIMAGE
+                [margin, y, label_w, row_h],
             );
         }
+        let edit = |id, value: &str, style| {
+            win::item(
+                dlg,
+                id,
+                "edit",
+                value,
+                WS_TABSTOP | ES_AUTOHSCROLL as u32 | style,
+                [input_x, y, text_w, row_h],
+            )
+        };
         match &f.kind {
             Kind::Text | Kind::Number => {
                 let style = if matches!(f.kind, Kind::Number) {
@@ -167,45 +249,38 @@ unsafe fn init(dlg: HWND, param: isize) {
                 } else {
                     0
                 };
-                let e = win::item(
-                    dlg,
-                    f.id,
-                    "edit",
-                    &f.value,
-                    WS_TABSTOP | ES_AUTOHSCROLL as u32 | style as u32,
-                    [input_x, y, input_w, 14],
-                );
-                let _ = e;
+                edit(f.id, &f.value, style as u32);
             }
-            Kind::Password(hint) => {
+            Kind::Multiline(limit) => {
                 let field = win::item(
                     dlg,
                     f.id,
                     "edit",
                     &f.value,
-                    WS_TABSTOP | ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32,
-                    [input_x, y, input_w, 14],
+                    WS_TABSTOP
+                        | WS_VSCROLL
+                        | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
+                    [input_x, y, input_w + browse_w + 3, row_h + MULTILINE_EXTRA],
                 );
+                SendMessageW(field, EM_SETLIMITTEXT, *limit, 0);
+                crate::theme::scrollbars(field);
+                y += MULTILINE_EXTRA;
+            }
+            Kind::Password(hint) => {
+                let field = edit(f.id, &f.value, ES_PASSWORD as u32);
                 if let Some(hint) = hint {
                     SendMessageW(field, EM_SETCUEBANNER, 1, wide(hint).as_ptr() as isize);
                 }
             }
             Kind::File => {
-                win::item(
-                    dlg,
-                    f.id,
-                    "edit",
-                    &f.value,
-                    WS_TABSTOP | ES_AUTOHSCROLL as u32,
-                    [input_x, y, input_w, 14],
-                );
+                edit(f.id, &f.value, 0);
                 win::item(
                     dlg,
                     2000 + f.id,
                     "button",
                     "...",
                     WS_TABSTOP | BS_PUSHBUTTON as u32,
-                    [input_x + input_w + 2, y, browse_w, 14],
+                    [input_x + input_w + 3, y, browse_w, row_h],
                 );
             }
             Kind::Choice(items) => {
@@ -216,6 +291,17 @@ unsafe fn init(dlg: HWND, param: isize) {
                     "",
                     WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
                     [input_x, y, input_w, 200],
+                );
+                let mut size = RECT {
+                    bottom: row_h,
+                    ..Default::default()
+                };
+                MapDialogRect(dlg, &mut size);
+                SendMessageW(
+                    cb,
+                    CB_SETITEMHEIGHT,
+                    usize::MAX,
+                    (size.bottom - 6).max(1) as isize,
                 );
                 for (_, disp) in items {
                     SendMessageW(cb, CB_ADDSTRING, 0, wide(disp).as_ptr() as isize);
@@ -237,11 +323,40 @@ unsafe fn init(dlg: HWND, param: isize) {
                     "button",
                     &f.label,
                     WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-                    [margin, y, label_w + input_w, 14],
+                    [input_x, y, input_w + browse_w, row_h],
                 );
                 if checked {
                     SendMessageW(b, BM_SETCHECK, BST_CHECKED as usize, 0);
                 }
+            }
+            Kind::HostKey => {
+                edit(KEY_TEXT, "", ES_READONLY as u32);
+                win::item(
+                    dlg,
+                    KEY_DELETE,
+                    "button",
+                    "삭제",
+                    WS_TABSTOP | BS_PUSHBUTTON as u32,
+                    [input_x + input_w + 3, y, browse_w, row_h],
+                );
+                if let Some(key) = &data.host_key {
+                    refresh_host_key(dlg, key);
+                }
+            }
+            Kind::Tunnels(value) => {
+                let count = value
+                    .borrow()
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .count();
+                win::item(
+                    dlg,
+                    f.id,
+                    "button",
+                    &format!("설정…  {count}개"),
+                    WS_TABSTOP | BS_PUSHBUTTON as u32,
+                    [input_x, y, 102, row_h],
+                );
             }
         }
         y += pitch;
@@ -258,7 +373,7 @@ unsafe fn init(dlg: HWND, param: isize) {
     );
     y += pitch;
 
-    let total_w = input_x + input_w + browse_w + margin;
+    let total_w = input_x + input_w + browse_w + margin + 3;
     let btn_y = y + 4;
     let bw = 70i32;
     let bx = total_w - margin - bw;
@@ -295,6 +410,7 @@ unsafe fn init(dlg: HWND, param: isize) {
 unsafe extern "system" fn dlg_proc(dlg: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     match msg {
         WM_INITDIALOG => {
+            crate::theme::window(dlg);
             init(dlg, lp);
             for id in [111, 121, 117, 122] {
                 let field = GetDlgItem(dlg, id);
@@ -320,6 +436,29 @@ unsafe extern "system" fn dlg_proc(dlg: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             if id == 115 && code == CBN_SELCHANGE as u16 {
                 refresh_auth(dlg, data.fields);
+                return 1;
+            }
+            if id == KEY_DELETE {
+                if let Some(key) = &data.host_key {
+                    delete_host_key(dlg, key);
+                }
+                return 1;
+            }
+            if let Some(Kind::Tunnels(value)) = data
+                .fields
+                .iter()
+                .find(|field| field.id == id)
+                .map(|f| &f.kind)
+            {
+                let initial = value.borrow().clone();
+                if let Some(changed) = super::tunnel_dialog::edit(dlg, initial) {
+                    let count = changed
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .count();
+                    *value.borrow_mut() = changed;
+                    win::set_text(get_ctl(dlg, id), &format!("설정…  {count}개"));
+                }
                 return 1;
             }
             if (2000..3000).contains(&id) {
@@ -361,17 +500,35 @@ pub(super) unsafe fn show(
     alternate: Option<&str>,
     submit: &mut dyn FnMut(bool, &Values) -> Result<(), String>,
 ) -> bool {
-    let height = (9 + 21 * fields.len() + 21 + 4 + 16 + 10) as i16;
+    show_with_key(owner, title, fields, primary, alternate, None, submit)
+}
+
+pub(super) unsafe fn show_with_key(
+    owner: HWND,
+    title: &str,
+    fields: Vec<Field>,
+    primary: &str,
+    alternate: Option<&str>,
+    host_key: Option<HostKey<'_>>,
+    submit: &mut dyn FnMut(bool, &Values) -> Result<(), String>,
+) -> bool {
+    let multiline = fields
+        .iter()
+        .filter(|field| matches!(field.kind, Kind::Multiline(_)))
+        .count();
+    let height =
+        (12 + 23 * fields.len() + MULTILINE_EXTRA as usize * multiline + 23 + 4 + 16 + 12) as i16;
     let state = FormData {
         title,
         fields: &fields,
         primary,
         alternate,
+        host_key,
         submit: RefCell::new(submit),
     };
     win::modal(
         owner,
-        310,
+        350,
         height,
         Some(dlg_proc),
         std::ptr::addr_of!(state) as isize,

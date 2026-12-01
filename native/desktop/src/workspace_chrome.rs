@@ -13,7 +13,6 @@ use super::{
     TAB_DOCK, TAB_MOVE_TO,
 };
 
-pub const CMD_LIBRARY: u16 = 4401;
 pub const CMD_NEW: u16 = 4402;
 pub const CMD_LAYOUT: u16 = 4403;
 pub const CMD_MOVE: u16 = 4404;
@@ -22,30 +21,40 @@ pub const CMD_SERVICES: u16 = 4406;
 pub const CMD_BROADCAST: u16 = 4407;
 pub const CMD_PRESETS: u16 = 4408;
 pub const CMD_CLOSE_TAB: u16 = 4409;
-pub const CMD_SIDEBAR: u16 = 4420;
+pub const CMD_LOCAL: u16 = 4431;
+pub const CMD_POWERSHELL: u16 = 4432;
+pub const CMD_SIDE_SESSIONS: u16 = 4433;
+pub const CMD_SIDE_SFTP: u16 = 4434;
+pub const CMD_TERMINAL_CONTRAST: u16 = 4435;
+pub const CMD_TERMINAL_COLORS: u16 = 4436;
+pub const RAIL_WIDTH: i32 = 61;
 
 const IDC_TAB: usize = 5000;
 const SS_NOTIFY: u32 = 0x100;
 const SS_LEFTNOWORDWRAP: u32 = 0x0c;
 pub const STATUS_HEIGHT: i32 = 23;
 const LABELS: [(&str, u16); 10] = [
-    ("세션 목록", CMD_LIBRARY),
+    ("PowerShell", CMD_POWERSHELL),
     ("새 창", CMD_NEW),
     ("분할", CMD_LAYOUT),
     ("탭 이동", CMD_MOVE),
     ("다시 연결", CMD_RECONNECT),
-    ("파일·모니터", CMD_SERVICES),
     ("동시 명령", CMD_BROADCAST),
     ("프리셋", CMD_PRESETS),
     ("탭 닫기", CMD_CLOSE_TAB),
-    ("사이드바", CMD_SIDEBAR),
+    ("고대비", CMD_TERMINAL_CONTRAST),
+    ("색상 설정", CMD_TERMINAL_COLORS),
 ];
 
 #[derive(Clone, Copy)]
 pub struct Chrome {
     pub tab: HWND,
     pub status: HWND,
+    pub metrics: HWND,
     buttons: [HWND; LABELS.len()],
+    local_tab: HWND,
+    rail: [HWND; 2],
+    pub sftp_hint: HWND,
 }
 
 pub unsafe fn init() -> Result<(), String> {
@@ -65,7 +74,9 @@ impl Chrome {
         let font = crate::fonts::ui_font();
         let mut buttons = [null_mut(); LABELS.len()];
         for (slot, (label, id)) in buttons.iter_mut().zip(LABELS) {
-            let style = if id == CMD_SIDEBAR {
+            let style = if matches!(id, CMD_POWERSHELL | CMD_TERMINAL_CONTRAST) {
+                BS_AUTOCHECKBOX
+            } else if id == CMD_BROADCAST {
                 BS_PUSHLIKE | BS_AUTOCHECKBOX
             } else {
                 BS_PUSHBUTTON
@@ -94,7 +105,14 @@ impl Chrome {
             0,
             w!("SysTabControl32"),
             null(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | TCS_HOTTRACK | TCS_TOOLTIPS,
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | WS_CLIPSIBLINGS
+                | WS_CLIPCHILDREN
+                | TCS_HOTTRACK
+                | TCS_FIXEDWIDTH
+                | TCS_TOOLTIPS,
             0,
             0,
             0,
@@ -107,7 +125,14 @@ impl Chrome {
         if tab.is_null() {
             return Err("탭 표시줄을 만들 수 없습니다.".into());
         }
-        SendMessageW(tab, WM_SETFONT, font as usize, 1);
+        SendMessageW(
+            tab,
+            WM_SETFONT,
+            crate::fonts::library_font(false) as usize,
+            1,
+        );
+        SendMessageW(tab, TCM_SETITEMSIZE, 0, (40 << 16) | 174);
+        crate::theme::tabs(tab);
         let status = CreateWindowExW(
             0,
             w!("STATIC"),
@@ -126,35 +151,91 @@ impl Chrome {
             return Err("연결 상태 표시줄을 만들 수 없습니다.".into());
         }
         SendMessageW(status, WM_SETFONT, font as usize, 1);
+        let metrics = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            WS_CHILD,
+            0,
+            0,
+            0,
+            0,
+            parent,
+            null_mut(),
+            instance,
+            null(),
+        );
+        if metrics.is_null() {
+            return Err("서버 상태 표시줄을 만들 수 없습니다.".into());
+        }
+        SendMessageW(metrics, WM_SETFONT, font as usize, 1);
+        crate::metrics_view::attach(metrics);
+        let tab_button = |label, id| {
+            crate::library_ui::win::control(
+                parent,
+                i32::from(id),
+                "BUTTON",
+                label,
+                WS_TABSTOP | (BS_PUSHLIKE | BS_AUTOCHECKBOX) as u32,
+                0,
+            )
+        };
+        let local_tab = tab_button("로컬 터미널", CMD_LOCAL);
+        let rail = [("세션", CMD_SIDE_SESSIONS), ("SFTP", CMD_SIDE_SFTP)]
+            .map(|(label, id)| tab_button(label, id));
+        let sftp_hint = crate::library_ui::win::control(parent, 0, "STATIC", "", 0, 0);
+        if local_tab.is_null() || rail.contains(&null_mut()) || sftp_hint.is_null() {
+            return Err("세로 탭을 만들 수 없습니다.".into());
+        }
         Ok(Self {
             tab,
             status,
+            metrics,
             buttons,
+            local_tab,
+            rail,
+            sftp_hint,
         })
     }
 
     pub unsafe fn layout(self, width: i32) {
         let available = (width - 8 - 4 * (LABELS.len() as i32 - 1)).max(0);
-        let width_per_button = available / LABELS.len() as i32;
+        let fixed = 102;
+        let width_per_button = (available - fixed).max(0) / (LABELS.len() as i32 - 1);
+        let mut x = 4;
         for (index, button) in self.buttons.into_iter().enumerate() {
-            let x = 4 + index as i32 * (width_per_button + 4);
+            let button_width = if LABELS[index].1 == CMD_POWERSHELL {
+                fixed
+            } else {
+                width_per_button
+            };
             SetWindowPos(
                 button,
                 null_mut(),
                 x,
                 4,
-                width_per_button,
+                button_width,
                 28,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            x += button_width + 4;
         }
+        SetWindowPos(
+            self.local_tab,
+            null_mut(),
+            4,
+            41,
+            125,
+            40,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         SetWindowPos(
             self.tab,
             null_mut(),
-            4,
+            134,
             38,
-            (width - 8).max(0),
-            29,
+            (width - 138).max(0),
+            46,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
@@ -211,15 +292,63 @@ impl Chrome {
     }
 
     pub unsafe fn availability(self, has_active: bool) {
-        for index in [3, 4, 5, 8] {
-            EnableWindow(self.buttons[index], i32::from(has_active));
+        for id in [CMD_MOVE, CMD_RECONNECT, CMD_CLOSE_TAB] {
+            EnableWindow(self.button(id), i32::from(has_active));
         }
     }
 
-    pub unsafe fn sidebar(self, enabled: bool, open: bool) {
-        let button = self.buttons[LABELS.len() - 1];
-        EnableWindow(button, i32::from(enabled));
-        SendMessageW(button, BM_SETCHECK, usize::from(open), 0);
+    fn button(self, id: u16) -> HWND {
+        self.buttons[LABELS
+            .iter()
+            .position(|(_, command)| *command == id)
+            .unwrap()]
+    }
+
+    pub unsafe fn shell(self, powershell: bool, active: bool) {
+        SendMessageW(
+            self.button(CMD_POWERSHELL),
+            BM_SETCHECK,
+            usize::from(powershell),
+            0,
+        );
+        SendMessageW(self.local_tab, BM_SETCHECK, usize::from(active), 0);
+    }
+
+    pub unsafe fn side_navigation(self, visible: bool, open: bool, sftp: bool) {
+        for (index, button) in self.rail.into_iter().enumerate() {
+            ShowWindow(button, if visible { SW_SHOWNA } else { SW_HIDE });
+            SendMessageW(
+                button,
+                BM_SETCHECK,
+                usize::from(open && (index == 1) == sftp),
+                0,
+            );
+            SetWindowPos(
+                button,
+                null_mut(),
+                5,
+                super::TOP_HEIGHT + 8 + index as i32 * 43,
+                RAIL_WIDTH - 10,
+                36,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub unsafe fn terminal_contrast(self, enabled: bool) {
+        SendMessageW(
+            self.button(CMD_TERMINAL_CONTRAST),
+            BM_SETCHECK,
+            usize::from(enabled),
+            0,
+        );
+    }
+
+    pub unsafe fn broadcast(self, available: bool, active: bool) {
+        let button = self.button(CMD_BROADCAST);
+        EnableWindow(button, i32::from(available));
+        SendMessageW(button, BM_SETCHECK, usize::from(active), 0);
+        EnableWindow(self.button(CMD_LAYOUT), i32::from(!active));
     }
 
     pub unsafe fn choose_layout(self, parent: HWND, active: Mode) -> Option<u16> {

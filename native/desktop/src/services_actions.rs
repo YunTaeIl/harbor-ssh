@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use harbor_ssh_transport::{RemoteList, SessionServices, TransferReport};
+use harbor_ssh_transport::{
+    DownloadTarget, RemoteChange, RemoteList, SessionServices, TransferReport, DOWNLOAD_COLLISION,
+};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::task::JoinHandle;
@@ -13,17 +15,29 @@ enum Internal {
         generation: u64,
         result: Result<RemoteList, String>,
     },
-    Metrics(Result<serde_json::Value, String>),
+    Metrics {
+        generation: u64,
+        result: Result<serde_json::Value, String>,
+    },
+    Changed {
+        label: &'static str,
+        dir: String,
+        result: Result<String, String>,
+    },
     Done {
         id: u64,
         upload: bool,
-        result: Result<TransferReport, String>,
+        result: Result<(TransferReport, Option<String>), String>,
     },
 }
 
 pub enum Event {
     Listed(Result<RemoteList, String>),
     Metrics(Result<serde_json::Value, String>),
+    Changed {
+        dir: String,
+        line: String,
+    },
     Job {
         id: u64,
         line: String,
@@ -32,7 +46,16 @@ pub enum Event {
         id: u64,
         refresh_dir: Option<String>,
         line: String,
+        open_local: Option<PathBuf>,
+        conflict: Option<DownloadRequest>,
     },
+}
+
+pub struct DownloadRequest {
+    pub remote: String,
+    pub folder: PathBuf,
+    pub name: String,
+    pub file: bool,
 }
 
 struct Job {
@@ -41,8 +64,12 @@ struct Job {
     local: PathBuf,
     remote: String,
     destination: PathBuf,
+    open_local: Option<PathBuf>,
+    download_target: DownloadTarget,
+    download_file: bool,
     progress: Arc<Mutex<Option<(u64, u64)>>>,
     last_progress: Option<(u64, u64)>,
+    started: Option<Instant>,
 }
 impl Job {
     fn name(&self) -> String {
@@ -72,18 +99,32 @@ fn base_name(path: &str) -> String {
     }
 }
 
-fn fmt_progress(done: u64, total: u64) -> String {
+fn rate(bytes: u64, seconds: f64) -> String {
+    format!(
+        "{}/s",
+        crate::services_tools::size(bytes as f64 / seconds.max(0.001))
+    )
+}
+
+fn fmt_progress(done: u64, total: u64, started: Option<Instant>) -> String {
     let percent = if total == 0 {
         0
     } else {
         ((done as u128) * 100 / (total as u128)) as u64
     };
-    format!(
-        "진행 중: {}% ({} / {})",
+    let mut text = format!(
+        "{}% · {} / {}",
         percent.min(100),
         crate::services_tools::size(done as f64),
         crate::services_tools::size(total as f64)
-    )
+    );
+    if let Some(seconds) = started
+        .map(|at| at.elapsed().as_secs_f64())
+        .filter(|seconds| *seconds >= 0.2)
+    {
+        text.push_str(&format!(" · {}", rate(done, seconds)));
+    }
+    text
 }
 
 fn summary_line(upload: bool, remote_name: &str, report: &TransferReport) -> String {
@@ -107,6 +148,8 @@ pub struct Actions {
     list_generation: u64,
     list_abort: Option<JoinHandle<()>>,
     metrics_abort: Option<JoinHandle<()>>,
+    metrics_generation: u64,
+    change_abort: Option<JoinHandle<()>>,
     metrics_inflight: bool,
     metrics_last: Option<Instant>,
     min_metrics_interval: Duration,
@@ -127,6 +170,8 @@ impl Actions {
             list_generation: 0,
             list_abort: None,
             metrics_abort: None,
+            metrics_generation: 0,
+            change_abort: None,
             metrics_inflight: false,
             metrics_last: None,
             min_metrics_interval: Duration::from_secs(4),
@@ -153,7 +198,7 @@ impl Actions {
     }
 
     pub fn metrics(&mut self) {
-        if self.metrics_inflight {
+        if self.metrics_inflight || !self.service.can_sample() {
             return;
         }
         if let Some(last) = self.metrics_last {
@@ -165,11 +210,31 @@ impl Actions {
         self.metrics_last = Some(Instant::now());
         let service = self.service.clone();
         let tx = self.tx.clone();
+        let generation = self.metrics_generation;
         let handle = self.runtime.spawn(async move {
             let result = service.metrics().await;
-            let _ = tx.send(Internal::Metrics(result)).await;
+            let _ = tx.send(Internal::Metrics { generation, result }).await;
         });
         self.metrics_abort = Some(handle);
+    }
+
+    pub fn monitoring_label(&self) -> &'static str {
+        if !self.service.monitoring() {
+            "서버 상태 꺼짐"
+        } else if !self.service.can_sample() {
+            "서버 상태 조회 불가"
+        } else {
+            "서버 상태 측정 중"
+        }
+    }
+
+    pub fn reset_monitoring(&mut self) {
+        self.metrics_generation = self.metrics_generation.wrapping_add(1);
+        if let Some(handle) = self.metrics_abort.take() {
+            handle.abort();
+        }
+        self.metrics_inflight = false;
+        self.metrics_last = None;
     }
 
     pub fn upload(&mut self, local: PathBuf, destination: String) {
@@ -185,8 +250,12 @@ impl Actions {
             local,
             remote: destination,
             destination: PathBuf::new(),
+            open_local: None,
+            download_target: DownloadTarget::Original,
+            download_file: false,
             progress,
             last_progress: None,
+            started: None,
         });
         self.notes.push(Event::Job {
             id,
@@ -194,7 +263,43 @@ impl Actions {
         });
     }
 
-    pub fn download(&mut self, remote: String, destination: PathBuf) {
+    pub fn download(&mut self, request: DownloadRequest, target: DownloadTarget) {
+        self.queue_download(request.remote, request.folder, None, target, request.file);
+    }
+
+    pub fn reserved_download(&self, folder: &Path, name: &str) -> bool {
+        let target = folder.join(name).to_string_lossy().to_lowercase();
+        self.active.iter().chain(&self.queue).any(|job| {
+            !job.upload
+                && !matches!(job.download_target, DownloadTarget::AutoNumber(_))
+                && job
+                    .destination
+                    .join(job.download_target.name(&job.name()))
+                    .to_string_lossy()
+                    .to_lowercase()
+                    == target
+        })
+    }
+
+    pub fn open(&mut self, remote: String, destination: PathBuf, name: &str) {
+        let target = destination.join(name);
+        self.queue_download(
+            remote,
+            destination,
+            Some(target),
+            DownloadTarget::Original,
+            true,
+        );
+    }
+
+    fn queue_download(
+        &mut self,
+        remote: String,
+        destination: PathBuf,
+        open_local: Option<PathBuf>,
+        target: DownloadTarget,
+        file: bool,
+    ) {
         let id = self.alloc_id();
         let name = base_name(&remote);
         let progress = Arc::new(Mutex::new(None));
@@ -204,13 +309,58 @@ impl Actions {
             local: PathBuf::new(),
             remote,
             destination,
+            open_local,
+            download_target: target,
+            download_file: file,
             progress,
             last_progress: None,
+            started: None,
         });
         self.notes.push(Event::Job {
             id,
             line: format!("다운로드 · {name} · 대기"),
         });
+    }
+
+    pub fn change(
+        &mut self,
+        path: String,
+        dir: String,
+        label: &'static str,
+        change: RemoteChange,
+    ) -> bool {
+        if self.change_abort.is_some() {
+            return false;
+        }
+        let service = self.service.clone();
+        let tx = self.tx.clone();
+        self.change_abort = Some(self.runtime.spawn(async move {
+            let result = service
+                .change(&path, change)
+                .await
+                .map(|()| format!("{label} 완료"));
+            let _ = tx.send(Internal::Changed { label, dir, result }).await;
+        }));
+        true
+    }
+
+    pub fn delete(&mut self, entries: Vec<(String, bool)>, dir: String) -> bool {
+        if self.change_abort.is_some() {
+            return false;
+        }
+        let service = self.service.clone();
+        let tx = self.tx.clone();
+        self.change_abort = Some(self.runtime.spawn(async move {
+            let result = service.delete_entries(&entries).await;
+            let _ = tx
+                .send(Internal::Changed {
+                    label: "삭제",
+                    dir,
+                    result,
+                })
+                .await;
+        }));
+        true
     }
 
     pub fn alloc_id(&mut self) -> u64 {
@@ -220,7 +370,7 @@ impl Actions {
     }
 
     pub fn has_transfers(&self) -> bool {
-        self.active.is_some() || !self.queue.is_empty()
+        self.active.is_some() || !self.queue.is_empty() || self.change_abort.is_some()
     }
 
     pub fn session(&self) -> (SessionServices, Handle) {
@@ -244,10 +394,20 @@ impl Actions {
                     events.push(Event::Listed(result));
                 }
             }
-            Internal::Metrics(result) => {
-                self.metrics_inflight = false;
-                self.metrics_abort = None;
-                events.push(Event::Metrics(result));
+            Internal::Metrics { generation, result } => {
+                if generation == self.metrics_generation {
+                    self.metrics_inflight = false;
+                    self.metrics_abort = None;
+                    events.push(Event::Metrics(result));
+                }
+            }
+            Internal::Changed { label, dir, result } => {
+                self.change_abort = None;
+                let line = match result {
+                    Ok(line) => line,
+                    Err(error) => format!("{label} 실패 · {error}"),
+                };
+                events.push(Event::Changed { dir, line });
             }
             Internal::Done { id, upload, result } => {
                 if self.active.as_ref().is_some_and(|job| job.id == id) {
@@ -259,15 +419,39 @@ impl Actions {
                             .and_then(|mut guard| guard.take())
                             .or(job.last_progress);
                         let name = job.name();
+                        let conflict = (result
+                            .as_ref()
+                            .is_err_and(|error| error == DOWNLOAD_COLLISION)
+                            && !upload
+                            && job.open_local.is_none())
+                        .then(|| DownloadRequest {
+                            name: job.download_target.name(&name).to_owned(),
+                            remote: job.remote.clone(),
+                            folder: job.destination.clone(),
+                            file: job.download_file,
+                        });
+                        let open_local = if result.is_ok() { job.open_local } else { None };
                         let refresh_dir = (upload && result.is_ok()).then_some(job.remote);
                         let line = match result {
-                            Ok(report) => {
+                            Ok((report, saved_name)) => {
                                 let summary = summary_line(upload, &name, &report);
+                                let summary = if let Some(saved_name) =
+                                    saved_name.filter(|saved| saved != &name)
+                                {
+                                    format!("{summary} → {saved_name}")
+                                } else {
+                                    summary
+                                };
                                 match final_progress {
                                     Some((done, total)) => format!(
-                                        "{summary} · {} / {}",
+                                        "{summary} · {} / {} · {}",
                                         crate::services_tools::size(done as f64),
-                                        crate::services_tools::size(total as f64)
+                                        crate::services_tools::size(total as f64),
+                                        rate(
+                                            done,
+                                            job.started
+                                                .map_or(0.0, |at| at.elapsed().as_secs_f64())
+                                        )
                                     ),
                                     None => summary,
                                 }
@@ -278,6 +462,8 @@ impl Actions {
                             id,
                             refresh_dir,
                             line,
+                            open_local,
+                            conflict,
                         });
                     }
                 }
@@ -296,7 +482,7 @@ impl Actions {
                         "{} · {} · {}",
                         job.direction(),
                         job.name(),
-                        fmt_progress(done, total)
+                        fmt_progress(done, total, job.started)
                     ),
                 });
             }
@@ -307,7 +493,7 @@ impl Actions {
         if self.active.is_some() {
             return;
         }
-        let job = match self.queue.pop_front() {
+        let mut job = match self.queue.pop_front() {
             Some(job) => job,
             None => return,
         };
@@ -323,6 +509,8 @@ impl Actions {
         let local = job.local.clone();
         let remote = job.remote.clone();
         let destination = job.destination.clone();
+        let target = job.download_target.clone();
+        job.started = Some(Instant::now());
         let progress_for_cb = progress.clone();
         let cb = move |done: u64, total: u64| {
             if let Ok(mut guard) = progress_for_cb.lock() {
@@ -331,9 +519,21 @@ impl Actions {
         };
         self.runtime.spawn(async move {
             let result = if upload {
-                service.upload(&local, &remote, cb).await
+                service
+                    .upload(&local, &remote, cb)
+                    .await
+                    .map(|report| (report, None))
             } else {
-                service.download(&remote, &destination, cb).await
+                service
+                    .download_as(&remote, &destination, &target, cb)
+                    .await
+                    .map(|(report, path)| {
+                        (
+                            report,
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned()),
+                        )
+                    })
             };
             let _ = tx.send(Internal::Done { id, upload, result }).await;
         });
@@ -347,6 +547,9 @@ impl Drop for Actions {
             handle.abort();
         }
         if let Some(handle) = self.metrics_abort.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.change_abort.take() {
             handle.abort();
         }
     }

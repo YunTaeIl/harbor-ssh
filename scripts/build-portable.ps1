@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([string]$OutputDirectory = (Join-Path $PSScriptRoot '../dist/rust'))
+param(
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../dist/rust'),
+    [switch]$Versioned
+)
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $manifest = Join-Path $repo 'native/desktop/Cargo.toml'
@@ -30,6 +33,12 @@ try {
     $version = $binary.VersionInfo
     if ($version.ProductName -ne 'Harbor SSH' -or $version.OriginalFilename -ne $name) {
         throw 'The executable is missing its Windows product resources.'
+    }
+    if ($Versioned) {
+        if ($version.ProductVersion -notmatch '^(\d+\.\d+\.\d+)\.0$') {
+            throw 'Expected a three-part release version in the Windows product resources.'
+        }
+        $name = "Harbor-SSH-Rust-$($Matches[1])-x64.exe"
     }
     [void][IO.Directory]::CreateDirectory($destination)
     $final = Join-Path $destination $name

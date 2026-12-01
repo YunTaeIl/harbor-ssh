@@ -34,10 +34,24 @@ pub(super) unsafe fn start_existing(
     supplied: Option<(String, bool)>,
     restoring: bool,
 ) -> Result<(), String> {
+    start(hwnd, id, supplied, restoring, false)
+}
+
+pub(super) unsafe fn reconnect(hwnd: HWND, id: &str) -> Result<(), String> {
+    start(hwnd, id, None, false, true)
+}
+
+unsafe fn start(
+    hwnd: HWND,
+    id: &str,
+    supplied: Option<(String, bool)>,
+    restoring: bool,
+    replace: bool,
+) -> Result<(), String> {
     let retry = with_state(hwnd, |cell| {
         let borrow = cell.borrow();
         let st = borrow.as_ref().ok_or("터미널 창이 닫혔습니다.")?;
-        if st.connection.is_some() {
+        if !replace && st.connection.is_some() {
             return Err("이미 연결 중이거나 연결되어 있습니다.");
         }
         Ok(st.retry_credentials)
@@ -76,15 +90,26 @@ pub(super) unsafe fn start_existing(
     let (rows, cols) = with_state(hwnd, |cell| {
         cell.borrow()
             .as_ref()
-            .filter(|st| st.connection.is_none())
+            .filter(|st| replace || st.connection.is_none())
             .map(|st| st.parser.screen().size())
     })
     .ok_or("터미널 창이 닫혔거나 연결 중입니다.")?;
     let supplied = pending.as_ref().map(|p| p.2.to_string());
     let link = connection::Connection::with_credential(hwnd, id.to_owned(), supplied, cols, rows)?;
+    let previous_view = if replace {
+        let view = pane_files(hwnd);
+        services_ui::close(hwnd);
+        Some(view)
+    } else {
+        None
+    };
     with_state(hwnd, |cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
+            if let Some(view) = previous_view {
+                st.file_view = view;
+            }
             st.ready = false;
+            st.directory = None;
             st.retry_credentials = false;
             st.pending_login = pending;
             st.connection = Some(link);
@@ -105,16 +130,4 @@ pub(super) fn persist_login(hwnd: HWND) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     Ok(())
-}
-
-pub(super) fn send(hwnd: HWND, bytes: &[u8]) -> Result<(), String> {
-    with_state(hwnd, |cell| {
-        let state = cell.borrow();
-        let link = state
-            .as_ref()
-            .filter(|st| st.ready)
-            .and_then(|st| st.connection.as_ref())
-            .ok_or("연결이 준비되지 않았습니다.")?;
-        link.send(bytes)
-    })
 }

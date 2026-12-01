@@ -1,4 +1,4 @@
-use super::form::{show, Field, Kind};
+use super::form::{show, show_with_key, Field, HostKey, Kind};
 use super::view::Catalog;
 use harbor_profile_store::HarborStore;
 use serde_json::Value;
@@ -19,6 +19,8 @@ const F_AUTH: i32 = 115;
 const F_KEY: i32 = 116;
 const F_SECRET: i32 = 117;
 const F_REMEMBER: i32 = 118;
+const F_MONITOR: i32 = 119;
+const F_TUNNELS: i32 = 123;
 const F_PNAME: i32 = 121;
 const F_PARENT: i32 = 122;
 
@@ -63,7 +65,7 @@ pub(super) unsafe fn profile(
         ("key".to_string(), "키 파일".to_string()),
     ];
 
-    let fields = vec![
+    let mut fields = vec![
         Field {
             id: F_FOLDER,
             label: "폴더".into(),
@@ -128,8 +130,42 @@ pub(super) unsafe fn profile(
                 String::new()
             },
         },
+        Field {
+            id: F_MONITOR,
+            label: "서버 상태 표시".into(),
+            kind: Kind::Check,
+            value: if editing.is_none_or(harbor_profile_store::monitors_server) {
+                "1".into()
+            } else {
+                String::new()
+            },
+        },
+        Field {
+            id: F_TUNNELS,
+            label: "SSH 터널".into(),
+            kind: Kind::Tunnels(std::cell::RefCell::new(super::tunnel_dialog::format_rules(
+                editing.and_then(|p| p.get("localForwards")),
+            ))),
+            value: String::new(),
+        },
     ];
 
+    let host_key = editing.and_then(|profile| {
+        let port = u16::try_from(uval(profile, "port")?).ok()?;
+        Some(HostKey {
+            store,
+            endpoint: harbor_profile_store::host_key_id(profile["host"].as_str()?, port),
+            address: super::view::address(profile),
+        })
+    });
+    if host_key.is_some() {
+        fields.push(Field {
+            id: 120,
+            label: "저장된 서버 키".into(),
+            kind: Kind::HostKey,
+            value: String::new(),
+        });
+    }
     let title = if is_new {
         "새 세션"
     } else {
@@ -137,12 +173,13 @@ pub(super) unsafe fn profile(
     };
     let mut result: Option<Saved> = None;
 
-    let ok = show(
+    let ok = show_with_key(
         owner,
         title,
         fields,
         "저장",
         Some("저장 후 연결"),
+        host_key,
         &mut |connect, values| {
             let name = values.get(&F_NAME).cloned().unwrap_or_default();
             let host = values.get(&F_HOST).cloned().unwrap_or_default();
@@ -188,7 +225,17 @@ pub(super) unsafe fn profile(
             out.insert("keyFile".into(), Value::String(key_file));
             out.insert("password".into(), Value::String(secret.clone()));
             out.insert("remember".into(), Value::Bool(remember));
+            out.insert(
+                "monitor".into(),
+                Value::Bool(values.get(&F_MONITOR).is_some_and(|v| v == "1")),
+            );
             out.insert("verifyOnConnect".into(), Value::Bool(connect));
+            if let Some(rules) = values.get(&F_TUNNELS) {
+                out.insert(
+                    "localForwards".into(),
+                    super::tunnel_dialog::parse_rules(rules)?,
+                );
+            }
             let obj = Value::Object(out);
 
             let saved = store
@@ -292,14 +339,17 @@ pub(super) unsafe fn move_to(
     owner: HWND,
     store: &HarborStore,
     model: &Catalog,
-    profile: &Value,
+    ids: &[String],
 ) -> bool {
-    let id = sval(profile, "id");
     let mut dests = model.choices(None);
     if dests.is_empty() {
         dests.push((String::new(), "루트".into()));
     }
-    let cur = sval(profile, "folderId");
+    let cur = ids
+        .first()
+        .and_then(|id| model.session(id))
+        .map(|profile| sval(profile, "folderId"))
+        .unwrap_or_default();
     let fields = vec![Field {
         id: F_PARENT,
         label: "대상 폴더".into(),
@@ -317,7 +367,7 @@ pub(super) unsafe fn move_to(
         &mut |_alt, values| {
             let dest = values.get(&F_PARENT).cloned().unwrap_or_default();
             store
-                .move_profile(&id, &dest)
+                .move_profiles(ids, &dest)
                 .map_err(|e| format!("이동 실패: {e}"))?;
             done = true;
             Ok(())
@@ -374,4 +424,37 @@ pub(super) unsafe fn credential(owner: HWND, profile: &Value) -> Option<(String,
     } else {
         None
     }
+}
+
+pub(super) unsafe fn connection_user(owner: HWND, store: &HarborStore, profile: &Value) -> bool {
+    let title = format!("{}에 연결", sval(profile, "name"));
+    show(
+        owner,
+        &title,
+        vec![Field {
+            id: F_USER,
+            label: "로그인 사용자".into(),
+            kind: Kind::Text,
+            value: String::new(),
+        }],
+        "연결",
+        None,
+        &mut |_, values| {
+            let user = values
+                .get(&F_USER)
+                .map(String::as_str)
+                .unwrap_or_default()
+                .trim();
+            if user.is_empty() {
+                return Err("로그인 사용자 이름을 입력하세요.".into());
+            }
+            let mut input = profile.clone();
+            input["user"] = Value::String(user.into());
+            input["remember"] = Value::Bool(bval(profile, "autoRemember", true));
+            store
+                .save_profile(&input)
+                .map(|_| ())
+                .map_err(|err| format!("사용자 이름 저장 실패 · {err}"))
+        },
+    )
 }

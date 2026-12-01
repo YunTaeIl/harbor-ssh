@@ -12,9 +12,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use super::workspace_geometry::{drag_ratio, hit_divider, hit_pane, GUTTER, TOP_HEIGHT};
 use super::workspace_model::{Bounds, Mode, TabId};
 use super::{
-    client_area, desk, edit_desk, move_tab, notify, open_window, remember_sidebar, render, select,
-    sidebar_width, SidebarPrefs, TabPlacement, HUB, SIDEBAR_DEFAULT,
+    client_area, client_dimensions, desk, edit_desk, move_tab, notify, open_window,
+    preferred_file_width, remember_sidebar, render, select, sidebar_width, SidePage, SidebarPrefs,
+    TabPlacement, FILE_WIDTH_DEFAULT, HUB, RAIL_WIDTH, SIDEBAR_DEFAULT,
 };
+
+#[derive(Clone, Copy)]
+enum PanelEdge {
+    Sidebar,
+    Files,
+}
 
 #[derive(Clone, Copy)]
 enum Gesture {
@@ -27,7 +34,8 @@ enum Gesture {
         axes: [bool; 2],
         offset: POINT,
     },
-    Sidebar {
+    Panel {
+        edge: PanelEdge,
         offset: i32,
         initial: i32,
     },
@@ -69,8 +77,8 @@ unsafe fn cancel(owner: HWND) {
 pub unsafe fn translate(msg: &MSG) -> bool {
     if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize {
         if let Some(drag) = DRAG.get() {
-            if let Gesture::Sidebar { initial, .. } = drag.gesture {
-                update_sidebar(drag.owner, initial);
+            if let Gesture::Panel { edge, initial, .. } = drag.gesture {
+                update_panel(drag.owner, edge, initial);
             }
             cancel(drag.owner);
             return true;
@@ -87,6 +95,9 @@ pub unsafe fn translate(msg: &MSG) -> bool {
             .cloned()
     });
     let Some(current) = current else { return false };
+    if current.broadcast.is_some() {
+        return false;
+    }
     let point = message_point(msg.lParam);
     let Some(tab) = current
         .chrome
@@ -112,6 +123,9 @@ unsafe fn divider_at(hwnd: HWND, point: POINT) -> [bool; 2] {
     let Some(current) = desk(hwnd) else {
         return [false; 2];
     };
+    if current.broadcast.is_some() || current.local_open || current.library_open {
+        return [false; 2];
+    }
     let (left, width, height) = client_area(hwnd, &current);
     hit_divider(
         width,
@@ -130,9 +144,21 @@ fn sidebar_divider(left: i32, height: i32, point: POINT) -> bool {
 #[cfg(test)]
 #[test]
 fn sidebar_divider_excludes_list_terminal_and_toolbar_edges() {
-    assert!(sidebar_divider(220, 600, POINT { x: 215, y: 70 }));
+    assert!(sidebar_divider(
+        220,
+        600,
+        POINT {
+            x: 215,
+            y: TOP_HEIGHT
+        }
+    ));
     assert!(sidebar_divider(220, 600, POINT { x: 219, y: 599 }));
-    for (x, y) in [(214, 80), (220, 80), (215, 69), (215, 600)] {
+    for (x, y) in [
+        (214, TOP_HEIGHT + 10),
+        (220, TOP_HEIGHT + 10),
+        (215, TOP_HEIGHT - 1),
+        (215, 600),
+    ] {
         assert!(!sidebar_divider(220, 600, POINT { x, y }));
     }
     assert!(!sidebar_divider(0, 600, POINT { x: 0, y: 100 }));
@@ -141,9 +167,33 @@ fn sidebar_divider_excludes_list_terminal_and_toolbar_edges() {
     assert_eq!(sidebar_width(0, 900), 150);
 }
 
-unsafe fn update_sidebar(hwnd: HWND, width: i32) {
-    edit_desk(hwnd, |desk| desk.panels["sideWidth"] = json!(width));
+unsafe fn update_panel(hwnd: HWND, edge: PanelEdge, width: i32) {
+    let key = match edge {
+        PanelEdge::Sidebar => "sideWidth",
+        PanelEdge::Files => "fileWidth",
+    };
+    edit_desk(hwnd, |desk| desk.panels[key] = json!(width));
     render(hwnd, false, false);
+}
+
+unsafe fn panel_divider(
+    hwnd: HWND,
+    current: &super::Desk,
+    point: POINT,
+) -> Option<(PanelEdge, i32)> {
+    if current.broadcast.is_some() {
+        return None;
+    }
+    let (left, _, height) = client_area(hwnd, current);
+    if left > RAIL_WIDTH && sidebar_divider(left, height, point) {
+        let edge = if SidePage::get(&current.panels) == SidePage::Sftp {
+            PanelEdge::Files
+        } else {
+            PanelEdge::Sidebar
+        };
+        return Some((edge, left));
+    }
+    None
 }
 
 pub unsafe fn cursor(hwnd: HWND) -> bool {
@@ -151,11 +201,8 @@ pub unsafe fn cursor(hwnd: HWND) -> bool {
     if GetCursorPos(&mut point) == 0 || ScreenToClient(hwnd, &mut point) == 0 {
         return false;
     }
-    let sidebar = desk(hwnd).is_some_and(|desk| {
-        let (left, _, height) = client_area(hwnd, &desk);
-        sidebar_divider(left, height, point)
-    });
-    let cursor = match (sidebar, divider_at(hwnd, point)) {
+    let panel = desk(hwnd).is_some_and(|desk| panel_divider(hwnd, &desk, point).is_some());
+    let cursor = match (panel, divider_at(hwnd, point)) {
         (true, _) | (false, [true, false]) => IDC_SIZEWE,
         (false, [true, true]) => IDC_SIZEALL,
         (false, [false, true]) => IDC_SIZENS,
@@ -172,17 +219,26 @@ pub unsafe fn mouse(hwnd: HWND, message: u32, lparam: LPARAM) -> bool {
             return false;
         };
         let (left, width, height) = client_area(hwnd, &current);
-        if sidebar_divider(left, height, point) {
+        if let Some((edge, boundary)) = panel_divider(hwnd, &current, point) {
             if message == WM_LBUTTONDBLCLK {
                 cancel(hwnd);
-                update_sidebar(hwnd, SIDEBAR_DEFAULT);
-                remember_sidebar(hwnd);
+                match edge {
+                    PanelEdge::Sidebar => {
+                        update_panel(hwnd, edge, SIDEBAR_DEFAULT);
+                        remember_sidebar(hwnd);
+                    }
+                    PanelEdge::Files => update_panel(hwnd, edge, FILE_WIDTH_DEFAULT),
+                }
             } else {
-                let initial = SidebarPrefs::from_panels(&current.panels).width;
+                let initial = match edge {
+                    PanelEdge::Sidebar => SidebarPrefs::from_panels(&current.panels).width,
+                    PanelEdge::Files => preferred_file_width(&current),
+                };
                 begin(Drag {
                     owner: hwnd,
-                    gesture: Gesture::Sidebar {
-                        offset: point.x - left,
+                    gesture: Gesture::Panel {
+                        edge,
+                        offset: point.x - boundary,
                         initial,
                     },
                 });
@@ -224,8 +280,8 @@ pub unsafe fn mouse(hwnd: HWND, message: u32, lparam: LPARAM) -> bool {
     };
     if message == WM_CAPTURECHANGED || message == WM_CANCELMODE {
         cancel(hwnd);
-        if let Gesture::Sidebar { initial, .. } = drag.gesture {
-            update_sidebar(hwnd, initial);
+        if let Gesture::Panel { edge, initial, .. } = drag.gesture {
+            update_panel(hwnd, edge, initial);
         }
         return true;
     }
@@ -272,12 +328,14 @@ pub unsafe fn mouse(hwnd: HWND, message: u32, lparam: LPARAM) -> bool {
                 render(hwnd, false, false);
             }
         }
-        (WM_MOUSEMOVE, Gesture::Sidebar { offset, .. }) => {
-            if let Some(current) = desk(hwnd) {
-                let (left, width, _) = client_area(hwnd, &current);
-                let next = sidebar_width(point.x - offset, left + width);
-                update_sidebar(hwnd, next);
-            }
+        (WM_MOUSEMOVE, Gesture::Panel { edge, offset, .. }) => {
+            let (width, _) = client_dimensions(hwnd);
+            let panel_width = point.x - offset - RAIL_WIDTH - GUTTER;
+            let next = match edge {
+                PanelEdge::Sidebar => sidebar_width(panel_width, width - RAIL_WIDTH),
+                PanelEdge::Files => crate::services_ui::to_dip(hwnd, panel_width).clamp(220, 4096),
+            };
+            update_panel(hwnd, edge, next);
         }
         (WM_LBUTTONUP, Gesture::Tab { id, start, dragged }) => {
             ClientToScreen(hwnd, &mut point);
@@ -291,10 +349,11 @@ pub unsafe fn mouse(hwnd: HWND, message: u32, lparam: LPARAM) -> bool {
             }
         }
         (WM_LBUTTONUP, Gesture::Divider { .. }) => cancel(hwnd),
-        (WM_LBUTTONUP, Gesture::Sidebar { initial, .. }) => {
+        (WM_LBUTTONUP, Gesture::Panel { edge, initial, .. }) => {
             cancel(hwnd);
-            if desk(hwnd)
-                .is_some_and(|desk| SidebarPrefs::from_panels(&desk.panels).width != initial)
+            if matches!(edge, PanelEdge::Sidebar)
+                && desk(hwnd)
+                    .is_some_and(|desk| SidebarPrefs::from_panels(&desk.panels).width != initial)
             {
                 remember_sidebar(hwnd);
             }
@@ -336,14 +395,18 @@ unsafe fn drop_tab(source: HWND, id: TabId, point: POINT) -> Result<(), String> 
         let mut client_point = point;
         ScreenToClient(root, &mut client_point);
         let x = client_point.x - left;
-        let slot = hit_pane(
-            width,
-            height,
-            target.layout.mode,
-            target.layout.ratios,
-            x,
-            client_point.y,
-        );
+        let slot = (!target.local_open && !target.library_open)
+            .then(|| {
+                hit_pane(
+                    width,
+                    height,
+                    target.layout.mode,
+                    target.layout.ratios,
+                    x,
+                    client_point.y,
+                )
+            })
+            .flatten();
         let mut placement = slot.map_or(TabPlacement::Current, TabPlacement::Slot);
         if slot.is_some()
             && target.layout.mode == Mode::One

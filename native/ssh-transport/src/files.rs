@@ -2,7 +2,7 @@ use std::{io, os::windows::ffi::OsStrExt, path::Path};
 
 use russh_sftp::client::SftpSession;
 use serde::Serialize;
-use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteEntry {
@@ -37,7 +37,7 @@ pub(crate) fn valid_remote_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
 }
 
-pub(crate) fn windows_name(name: &str) -> Result<(), String> {
+pub fn windows_name(name: &str) -> Result<(), String> {
     let base = name
         .split('.')
         .next()
@@ -116,7 +116,7 @@ pub(crate) async fn list(sftp: &SftpSession, dir: &str) -> Result<RemoteList, St
 
 /// Staging and final names reside in the same target directory. MoveFileExW
 /// with no replacement flag commits either a file or a directory atomically.
-pub(crate) fn publish_local(staged: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn publish_local(staged: &Path, destination: &Path, replace: bool) -> io::Result<()> {
     fn wide(path: &Path) -> io::Result<Vec<u16>> {
         let mut encoded: Vec<_> = path.as_os_str().encode_wide().collect();
         if encoded.contains(&0) {
@@ -131,7 +131,12 @@ pub(crate) fn publish_local(staged: &Path, destination: &Path) -> io::Result<()>
     }
     let from = wide(&parent.join(staged.file_name().ok_or(io::ErrorKind::InvalidInput)?))?;
     let to = wide(&parent.join(destination.file_name().ok_or(io::ErrorKind::InvalidInput)?))?;
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+    let flags = if replace {
+        MOVEFILE_REPLACE_EXISTING
+    } else {
+        0
+    };
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -179,14 +184,14 @@ mod tests {
         let dest = dir.join("dest");
         std::fs::write(&staged, b"new").unwrap();
         std::fs::write(&dest, b"original").unwrap();
-        assert!(publish_local(&staged, &dest).is_err());
+        assert!(publish_local(&staged, &dest, false).is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"original");
         assert_eq!(std::fs::read(&staged).unwrap(), b"new");
         std::fs::remove_file(&staged).unwrap();
         std::fs::remove_file(&dest).unwrap();
         std::fs::create_dir(&staged).unwrap();
         std::fs::create_dir(&dest).unwrap();
-        assert!(publish_local(&staged, &dest).is_err());
+        assert!(publish_local(&staged, &dest, false).is_err());
         assert!(staged.is_dir() && dest.is_dir());
         std::fs::remove_dir(&staged).unwrap();
         std::fs::remove_dir(&dest).unwrap();

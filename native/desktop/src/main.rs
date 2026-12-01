@@ -29,19 +29,29 @@ mod fonts;
 #[cfg(test)]
 mod ime_probe;
 mod library_ui;
+mod local_console;
+mod metrics_view;
 mod pane;
 mod placement;
+mod scrollbar;
 mod selection;
 mod services_actions;
+mod services_dialogs;
 mod services_preferences;
+mod services_table;
 mod services_tools;
 mod services_ui;
+mod session_close_dialog;
 mod shell_drag;
+mod terminal_color_dialog;
+mod terminal_contrast;
 mod terminal_frame;
 mod terminal_keyboard;
 mod terminal_mouse;
+mod terminal_palette;
 mod terminal_responses;
 mod terminal_wake;
+mod theme;
 mod workspace;
 
 const TITLE: &str = "Harbor SSH — Native Preview";
@@ -101,6 +111,16 @@ impl SurrogateBuffer {
 
 type PendingLogin = (String, Option<String>, zeroize::Zeroizing<String>, bool);
 
+#[derive(Default)]
+struct PaintedGrid {
+    size: (u16, u16),
+    cells: Vec<Option<vt100::Cell>>,
+    selection: selection::Selection,
+    cursor: Option<(u16, u16)>,
+}
+
+const TERMINAL_DIRECTORY: u32 = WM_APP + 57;
+
 struct WindowState {
     hwnd: HWND,
     parser: Parser,
@@ -112,11 +132,16 @@ struct WindowState {
     selection: selection::Selection,
     drag_start: Option<(i32, i32)>,
     connection: Option<connection::Connection>,
+    local: Option<local_console::LocalConsole>,
     pending_login: Option<PendingLogin>,
     retry_credentials: bool,
     file_view: (String, bool),
     wheel_delta: i32,
     frame: RefCell<Option<terminal_frame::Frame>>,
+    painted: RefCell<PaintedGrid>,
+    directory: Option<String>,
+    terminal_activity: u64,
+    follow_directory: bool,
     online_mode: bool,
     ready: bool,
 }
@@ -136,11 +161,16 @@ impl WindowState {
             selection: selection::Selection::default(),
             drag_start: None,
             connection: None,
+            local: None,
             pending_login: None,
             retry_credentials: false,
             file_view: (".".to_string(), true),
             wheel_delta: 0,
             frame: RefCell::default(),
+            painted: RefCell::default(),
+            directory: None,
+            terminal_activity: 0,
+            follow_directory: false,
             online_mode: false,
             ready: false,
         };
@@ -169,14 +199,30 @@ impl WindowState {
         if bytes.is_empty() {
             return;
         }
+        self.terminal_activity = self.terminal_activity.wrapping_add(1);
         self.parser.process(bytes);
+        if let Some(path) = self.parser.callbacks_mut().take_directory() {
+            if self.directory.as_ref() != Some(&path) {
+                self.directory = Some(path);
+                unsafe { PostMessageW(self.hwnd, TERMINAL_DIRECTORY, 0, 0) };
+            }
+        }
         let response = self.parser.callbacks_mut().take();
         if !response.is_empty() {
-            if let Some(link) = self.connection.as_ref() {
-                if let Err(reason) = link.send(&response) {
-                    caption(self.hwnd, &reason);
-                }
-            }
+            self.send(&response);
+        }
+    }
+
+    fn send(&self, bytes: &[u8]) {
+        let result = if let Some(local) = &self.local {
+            local.send(bytes)
+        } else if let Some(link) = &self.connection {
+            link.send(bytes)
+        } else {
+            return;
+        };
+        if let Err(reason) = result {
+            caption(self.hwnd, &reason);
         }
     }
 
@@ -198,11 +244,8 @@ impl WindowState {
         if !self.online_mode {
             self.feed(bytes);
         } else if self.ready {
-            if let Some(link) = self.connection.as_ref() {
-                if let Err(reason) = link.send(bytes) {
-                    caption(self.hwnd, &reason);
-                }
-            }
+            self.terminal_activity = self.terminal_activity.wrapping_add(1);
+            self.send(bytes);
         }
     }
 
@@ -213,6 +256,9 @@ impl WindowState {
         if cr != rows || cc != cols {
             self.selection.clear();
             self.parser.screen_mut().set_size(rows, cols);
+            if let Some(local) = &self.local {
+                local.resize(rows, cols);
+            }
             if self.ready {
                 if let Some(link) = self.connection.as_ref() {
                     if let Err(reason) = link.resize(cols, rows) {
@@ -238,9 +284,7 @@ impl WindowState {
             if hdc.is_null() {
                 return;
             }
-            // Paint directly into the DWM-provided window surface. A second device bitmap
-            // costs a compositor frame on some drivers. WM_PRINT uses its own cached copy.
-            self.draw(hdc);
+            self.present(hdc);
             EndPaint(self.hwnd, &ps);
         }
     }
@@ -260,16 +304,83 @@ impl WindowState {
             rect.right,
             rect.bottom,
             revision,
-            |memory| self.draw(memory),
+            |memory, fresh| self.draw_changed_rows(memory, fresh),
         ) {
             self.draw(dc);
+        }
+    }
+
+    unsafe fn draw_changed_rows(&self, dc: HDC, fresh: bool) {
+        let screen = self.parser.screen();
+        let (rows, columns) = screen.size();
+        let mut previous = self.painted.borrow_mut();
+        let full = fresh || previous.size != (rows, columns);
+        if full {
+            previous.size = (rows, columns);
+            previous.cells.clear();
+            previous
+                .cells
+                .resize(usize::from(rows) * usize::from(columns), None);
+        }
+        let cursor =
+            (!screen.hide_cursor() && screen.scrollback() == 0).then(|| screen.cursor_position());
+        let mut first = rows;
+        let mut last = 0;
+        for row in 0..rows {
+            let cursor_changed = cursor != previous.cursor
+                && (cursor.is_some_and(|(y, _)| y == row)
+                    || previous.cursor.is_some_and(|(y, _)| y == row));
+            let mut changed = full
+                || cursor_changed
+                || previous.selection.row_bounds(row, columns)
+                    != self.selection.row_bounds(row, columns);
+            for col in 0..columns {
+                let index = usize::from(row) * usize::from(columns) + usize::from(col);
+                let current = screen.cell(row, col);
+                if previous.cells[index].as_ref() != current {
+                    previous.cells[index] = current.cloned();
+                    changed = true;
+                }
+            }
+            if changed {
+                first = first.min(row);
+                last = row;
+            }
+        }
+        previous.selection = self.selection;
+        previous.cursor = cursor;
+        if full {
+            self.draw(dc);
+        } else if first < rows {
+            let saved = SaveDC(dc);
+            if saved != 0 {
+                let mut bounds = RECT::default();
+                GetClientRect(self.hwnd, &mut bounds);
+                IntersectClipRect(
+                    dc,
+                    0,
+                    i32::from(first) * self.cell_h,
+                    bounds.right,
+                    (i32::from(last) + 1) * self.cell_h,
+                );
+                self.draw(dc);
+                RestoreDC(dc, saved);
+            } else {
+                self.draw(dc);
+            }
         }
     }
 
     unsafe fn draw(&self, hdc: HDC) {
         let mut dirty: RECT = zeroed();
         GetClipBox(hdc, &mut dirty);
-        FillRect(hdc, &dirty, GetStockObject(BLACK_BRUSH) as HBRUSH);
+        let settings = terminal_palette::current();
+        let palette = settings.colors();
+        let background = palette[terminal_palette::BACKGROUND];
+        let foreground = palette[terminal_palette::FOREGROUND];
+        let canvas = CreateSolidBrush(background);
+        FillRect(hdc, &dirty, canvas);
+        DeleteObject(canvas);
         let cw = self.cell_w;
         let ch = self.cell_h;
         let mut current_font = self.fonts.normal();
@@ -282,6 +393,7 @@ impl WindowState {
         let cursor_visible = !screen.hide_cursor() && screen.scrollback() == 0;
 
         let advances = vec![cw; usize::from(cols)];
+        let mut contrast = terminal_contrast::enabled().then(terminal_contrast::Colors::default);
         let mut text = Vec::with_capacity(usize::from(cols));
         for row in 0..rows {
             let y = i32::from(row) * ch;
@@ -325,7 +437,10 @@ impl WindowState {
                         SelectObject(hdc, font);
                         current_font = font;
                     }
-                    SetTextColor(hdc, vt_to_gdi(vt100::Color::Default, true));
+                    let text_color = contrast.as_mut().map_or(foreground, |contrast| {
+                        contrast.foreground(foreground, background, "text")
+                    });
+                    SetTextColor(hdc, text_color);
                     ExtTextOutW(
                         hdc,
                         0,
@@ -359,24 +474,27 @@ impl WindowState {
                     right: x + cw * span,
                     bottom: y + ch,
                 };
-                let mut bg = vt_to_gdi(cell.bgcolor(), false);
-                let mut fg = vt_to_gdi(cell.fgcolor(), true);
+                let mut bg = vt_to_gdi(cell.bgcolor(), background, &palette);
+                let mut fg = vt_to_gdi(cell.fgcolor(), foreground, &palette);
                 if cell.inverse() {
                     std::mem::swap(&mut fg, &mut bg);
                 }
                 if self.selection.contains(row, col)
                     || (wide && self.selection.contains(row, col + 1))
                 {
-                    bg = rgb(38, 80, 126);
-                    fg = rgb(255, 255, 255);
+                    bg = settings.selection();
+                    fg = foreground;
                 }
-                if bg != rgb(0, 0, 0) {
+                if bg != background {
                     let brush = CreateSolidBrush(bg);
                     FillRect(hdc, &rc, brush);
                     DeleteObject(brush as HGDIOBJ);
                 }
                 if contents.is_empty() {
                     continue;
+                }
+                if let Some(contrast) = &mut contrast {
+                    fg = contrast.foreground(fg, bg, contents);
                 }
                 let font = self.fonts.for_cell(cell);
                 if current_font != font {
@@ -404,14 +522,14 @@ impl WindowState {
                 right: x + cw,
                 bottom: y + ch,
             };
-            let brush = CreateSolidBrush(rgb(210, 210, 210));
+            let brush = CreateSolidBrush(palette[terminal_palette::CURSOR]);
             FillRect(hdc, &rc, brush);
             DeleteObject(brush as HGDIOBJ);
             if let Some(cell) = screen.cell(cy, cx) {
                 let contents = cell.contents();
                 if !contents.is_empty() {
                     SelectObject(hdc, self.fonts.for_cell(cell));
-                    SetTextColor(hdc, rgb(0, 0, 0));
+                    SetTextColor(hdc, background);
                     let mut wbuf: Vec<u16> = contents.encode_utf16().collect();
                     DrawTextW(
                         hdc,
@@ -428,36 +546,12 @@ impl WindowState {
     }
 }
 
-fn vt_to_gdi(c: vt100::Color, is_fg: bool) -> COLORREF {
-    const PAL: [COLORREF; 16] = [
-        rgb(0, 0, 0),
-        rgb(128, 0, 0),
-        rgb(0, 128, 0),
-        rgb(128, 128, 0),
-        rgb(0, 0, 128),
-        rgb(128, 0, 128),
-        rgb(0, 128, 128),
-        rgb(192, 192, 192),
-        rgb(128, 128, 128),
-        rgb(255, 0, 0),
-        rgb(0, 255, 0),
-        rgb(255, 255, 0),
-        rgb(0, 0, 255),
-        rgb(255, 0, 255),
-        rgb(0, 255, 255),
-        rgb(255, 255, 255),
-    ];
+fn vt_to_gdi(c: vt100::Color, default: COLORREF, palette: &terminal_palette::Palette) -> COLORREF {
     match c {
-        vt100::Color::Default => {
-            if is_fg {
-                rgb(220, 220, 220)
-            } else {
-                rgb(0, 0, 0)
-            }
-        }
+        vt100::Color::Default => default,
         vt100::Color::Idx(i) => {
             if (i as usize) < 16 {
-                PAL[i as usize]
+                palette[i as usize]
             } else if i < 232 {
                 let j = i - 16;
                 let level = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
@@ -509,6 +603,19 @@ unsafe fn redraw(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0);
 }
 
+unsafe fn redraw_terminal_colors() {
+    let windows = PANES.with(|panes| panes.borrow().keys().copied().collect::<Vec<_>>());
+    for window in windows {
+        let hwnd = window as HWND;
+        with_state(hwnd, |pane| {
+            if let Some(state) = pane.borrow().as_ref() {
+                state.frame.borrow_mut().take();
+            }
+        });
+        redraw(hwnd);
+    }
+}
+
 // ---------- Entry ----------
 
 fn preview_dir() -> Option<PathBuf> {
@@ -540,7 +647,7 @@ unsafe fn create_window_for(parent: HWND, state_dir: Option<PathBuf>) -> HWND {
     wc.hInstance = hinst;
     wc.hIcon = LoadIconW(hinst, 101usize as _);
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-    wc.hbrBackground = GetStockObject(BLACK_BRUSH) as HBRUSH;
+    wc.hbrBackground = theme::brush(theme::TERMINAL);
     wc.lpszClassName = class_name;
     RegisterClassW(&wc);
 
@@ -583,14 +690,82 @@ unsafe fn create_window_for(parent: HWND, state_dir: Option<PathBuf>) -> HWND {
     hwnd
 }
 
+unsafe fn start_local_shell(hwnd: HWND, powershell: bool, restart: bool) {
+    with_state(hwnd, |cell| {
+        let mut state = cell.borrow_mut();
+        let Some(state) = state.as_mut() else { return };
+        if state.local.is_some() && !restart {
+            return;
+        }
+        drop(state.local.take());
+        let (rows, cols) = state.parser.screen().size();
+        state.parser = terminal_responses::parser(rows, cols, SCROLLBACK_ROWS);
+        state.selection.clear();
+        state.online_mode = true;
+        state.ready = false;
+        match local_console::LocalConsole::start(hwnd, powershell, rows, cols) {
+            Ok(local) => {
+                state.local = Some(local);
+                state.ready = true;
+            }
+            Err(error) => {
+                state.feed(format!("로컬 터미널을 열 수 없습니다. {error}\r\n").as_bytes())
+            }
+        }
+    });
+    redraw(hwnd);
+}
+
+unsafe fn poll_local_shell(hwnd: HWND) {
+    let (received, more) = with_state(hwnd, |cell| {
+        let mut state = cell.borrow_mut();
+        let Some(state) = state.as_mut() else {
+            return (false, false);
+        };
+        for index in 0..64 {
+            match state
+                .local
+                .as_mut()
+                .and_then(local_console::LocalConsole::next)
+            {
+                Some(local_console::Output::Data(data)) => state.feed(&data),
+                Some(local_console::Output::Exited) => {
+                    state.local.take();
+                    state.ready = false;
+                    state.feed(
+                        "\r\n로컬 셸이 종료되었습니다. '로컬 터미널'을 누르면 다시 엽니다.\r\n"
+                            .as_bytes(),
+                    );
+                    return (true, false);
+                }
+                None => return (index != 0, false),
+            }
+        }
+        (true, true)
+    });
+    if received {
+        redraw(hwnd);
+    }
+    if more {
+        PostMessageW(hwnd, terminal_wake::EVENT_READY, 0, 0);
+    }
+}
+
 fn main() {
     unsafe {
         let _ole = OleThread::initialize();
-        if !std::env::args_os()
-            .skip(1)
-            .any(|arg| arg == "--session" || arg == "--preview" || arg == "--state-dir")
+        let mut args = std::env::args_os().skip(1);
+        let preset = args
+            .next()
+            .filter(|arg| arg == "--preset")
+            .and_then(|_| args.next())
+            .and_then(|id| id.into_string().ok());
+        if preset.is_some()
+            || !std::env::args_os()
+                .skip(1)
+                .any(|arg| arg == "--session" || arg == "--preview" || arg == "--state-dir")
         {
-            if let Err(reason) = workspace::run() {
+            if let Err(reason) = workspace::run(preset.as_deref()) {
                 let text: Vec<u16> = reason.encode_utf16().chain(Some(0)).collect();
                 MessageBoxW(
                     null_mut(),
@@ -668,7 +843,9 @@ unsafe fn create_terminal_pane(
     id: &str,
     login: Option<(String, bool)>,
 ) -> Result<HWND, String> {
-    pane::open(parent, id, login, false)
+    let hwnd = pane::open(parent, id, login, false)?;
+    restore_pane_files(hwnd, ".", false);
+    Ok(hwnd)
 }
 
 unsafe fn restore_terminal_pane(parent: HWND, id: &str) -> Result<HWND, String> {
@@ -676,17 +853,25 @@ unsafe fn restore_terminal_pane(parent: HWND, id: &str) -> Result<HWND, String> 
 }
 
 unsafe fn reconnect_pane(hwnd: HWND, id: &str) -> Result<(), String> {
-    pane::start_existing(hwnd, id, None, false)
-}
-
-fn send_to_pane(hwnd: HWND, bytes: &[u8]) -> Result<(), String> {
-    pane::send(hwnd, bytes)
+    pane::reconnect(hwnd, id)
 }
 
 fn pane_is_connected(hwnd: HWND) -> bool {
     with_state(hwnd, |s| {
         s.borrow().as_ref().is_some_and(|state| state.ready)
     })
+}
+
+unsafe fn input_targets(origin: HWND, mut send: impl FnMut(&mut WindowState)) {
+    let targets = workspace::broadcast_targets(origin).unwrap_or_else(|| vec![origin]);
+    for pane in targets {
+        with_state(pane, |cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                send(state);
+                redraw(pane);
+            }
+        });
+    }
 }
 
 unsafe fn terminal_pretranslate(msg: &MSG) -> bool {
@@ -714,19 +899,26 @@ unsafe fn terminal_pretranslate(msg: &MSG) -> bool {
         scroll_pane(msg.hwnd, if vk == VK_PRIOR { 1 } else { -1 }, true);
         return true;
     }
-    with_state(msg.hwnd, |cell| {
-        let mut borrow = cell.borrow_mut();
-        let Some(state) = borrow.as_mut() else {
-            return false;
-        };
-        let app_cursor = state.parser.screen().application_cursor();
-        if let Some(bytes) = terminal_keyboard::encode(vk, app_cursor, shift, alt, ctrl) {
-            state.input(&bytes);
-            redraw(msg.hwnd);
-            return true;
-        }
-        false
-    })
+    let encode = |state: &WindowState| {
+        terminal_keyboard::encode(
+            vk,
+            state.parser.screen().application_cursor(),
+            shift,
+            alt,
+            ctrl,
+        )
+    };
+    let handled = with_state(msg.hwnd, |cell| {
+        cell.borrow().as_deref().and_then(encode).is_some()
+    });
+    if handled {
+        input_targets(msg.hwnd, |state| {
+            if let Some(bytes) = encode(state) {
+                state.input(&bytes);
+            }
+        });
+    }
+    handled
 }
 
 unsafe fn scroll_pane(hwnd: HWND, amount: i32, page: bool) {
@@ -843,24 +1035,44 @@ unsafe fn show_services(hwnd: HWND, restore_dir: Option<&str>) {
         state.ready.then_some(())?;
         state.connection.as_ref()?.services()
     });
-    if let Some((services, runtime, profile)) = resources {
-        match connection::store() {
-            Ok(store) => match restore_dir {
-                Some(dir) => {
-                    services_ui::open_restored(hwnd, services, runtime, &profile, store, dir)
+    if let Some((services, runtime)) = resources {
+        let restore = services_ui::snapshot(hwnd).is_none();
+        let (dir, _) = pane_files(hwnd);
+        match restore_dir {
+            Some(path) => services_ui::open_restored(hwnd, services, runtime, path),
+            None => {
+                services_ui::open(hwnd, services, runtime);
+                if restore && dir != "." && terminal_follow(hwnd, None).1.is_none() {
+                    services_ui::restore(hwnd, &dir, false);
                 }
-                None => {
-                    let restore = services_ui::snapshot(hwnd).is_none();
-                    let (dir, _) = pane_files(hwnd);
-                    services_ui::open(hwnd, services, runtime, &profile, store);
-                    if restore && dir != "." {
-                        services_ui::restore(hwnd, &dir, false);
-                    }
-                }
-            },
-            Err(reason) => caption(hwnd, &reason),
+            }
         }
     }
+}
+
+pub(crate) fn terminal_follow(hwnd: HWND, change: Option<bool>) -> (bool, Option<String>) {
+    with_state(hwnd, |state| {
+        let mut state = state.borrow_mut();
+        let Some(pane) = state.as_mut() else {
+            return (false, None);
+        };
+        if let Some(enabled) = change {
+            pane.follow_directory = enabled;
+        }
+        (
+            pane.follow_directory,
+            pane.directory.clone().filter(|_| pane.follow_directory),
+        )
+    })
+}
+
+pub(crate) fn terminal_activity(hwnd: HWND) -> u64 {
+    with_state(hwnd, |state| {
+        state
+            .borrow()
+            .as_ref()
+            .map_or(0, |pane| pane.terminal_activity)
+    })
 }
 
 fn caption(hwnd: HWND, status: &str) {
@@ -892,6 +1104,7 @@ unsafe fn poll_connection(hwnd: HWND) {
                 }
             }),
             Some(Event::Ready) => {
+                workspace::record_opened(hwnd);
                 with_state(hwnd, |s| {
                     if let Some(st) = s.borrow_mut().as_mut() {
                         st.ready = true;
@@ -1024,6 +1237,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         terminal_wake::EVENT_READY => {
+            poll_local_shell(hwnd);
             poll_connection(hwnd);
             0
         }
@@ -1138,6 +1352,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CLOSE => {
+            if GetAncestor(hwnd, GA_ROOT) == hwnd
+                && pane_is_connected(hwnd)
+                && (IsWindowEnabled(hwnd) == 0 || !workspace::confirm_ssh_close(hwnd, 1))
+            {
+                return 0;
+            }
             services_ui::close(hwnd);
             let dir = with_state(hwnd, |s| {
                 s.borrow().as_ref().and_then(|st| st.state_dir.clone())
@@ -1159,6 +1379,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             redraw(hwnd);
             0
         }
+        WM_ERASEBKGND => 1,
+        TERMINAL_DIRECTORY => {
+            let (_, path) = terminal_follow(hwnd, None);
+            if let Some(path) = path {
+                services_ui::follow_path(hwnd, &path);
+            }
+            0
+        }
         WM_PAINT => {
             with_state(hwnd, |s| {
                 if let Some(st) = s.borrow().as_ref() {
@@ -1176,24 +1404,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CHAR => {
             // Default IME handling delivers committed UTF-16 units via WM_CHAR.
             let unit = (wparam as u32) as u16;
-            with_state(hwnd, |s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    if let Some(text) = st.surrogates.push(unit) {
-                        st.echo_text(&text);
-                    }
-                    redraw(hwnd);
-                }
-            });
+            let text = with_state(hwnd, |s| s.borrow_mut().as_mut()?.surrogates.push(unit));
+            if let Some(text) = text {
+                input_targets(hwnd, |state| state.echo_text(&text));
+            }
             0
         }
         WM_SYSCHAR if (32..=126).contains(&wparam) => {
             // Printable Alt combinations (e.g. Alt+B in a shell) use the user's keyboard layout.
-            with_state(hwnd, |cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    state.input(&[0x1b, wparam as u8]);
-                    redraw(hwnd);
-                }
-            });
+            input_targets(hwnd, |state| state.input(&[0x1b, wparam as u8]));
             0
         }
         WM_PASTE => {
@@ -1247,7 +1466,11 @@ unsafe fn copy_selection(hwnd: HWND) -> bool {
     if text.is_empty() {
         return false;
     }
-    let h = clipboard_memory(&text);
+    copy_text(hwnd, &text)
+}
+
+unsafe fn copy_text(hwnd: HWND, text: &str) -> bool {
+    let h = clipboard_memory(text);
     if h.is_null() {
         return false;
     }
@@ -1293,6 +1516,19 @@ unsafe fn do_paste(hwnd: HWND) {
     deliver_paste(hwnd, &text);
 }
 
+pub(crate) unsafe fn update_pane_monitoring(hwnd: HWND, enabled: bool) -> bool {
+    let changed = with_state(hwnd, |s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|st| st.connection.as_ref()?.services())
+            .is_some_and(|(services, _)| services.set_monitoring(enabled))
+    });
+    if changed {
+        services_ui::monitoring_changed(hwnd);
+    }
+    changed
+}
+
 unsafe fn clipboard_text(h: HGLOBAL) -> Option<String> {
     if h.is_null() {
         return None;
@@ -1320,19 +1556,32 @@ unsafe fn clipboard_text(h: HGLOBAL) -> Option<String> {
 }
 
 unsafe fn deliver_paste(hwnd: HWND, text: &str) {
-    let bracketed = with_state(hwnd, |s| {
-        s.borrow()
-            .as_ref()
-            .map(|st| st.parser.screen().bracketed_paste())
-            .unwrap_or(false)
+    let clean = clean_paste(text);
+    if clean.is_empty() {
+        return;
+    }
+    if clean.contains('\n')
+        && MessageBoxW(
+            GetAncestor(hwnd, GA_ROOT),
+            w!("줄바꿈이 있는 텍스트입니다. 붙여넣으면 명령이 실행될 수 있습니다. 계속하시겠습니까?"),
+            w!("여러 줄 붙여넣기"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        ) != IDYES
+    {
+        return;
+    }
+    input_targets(hwnd, |state| {
+        let framed = paste_frame(&clean, state.parser.screen().bracketed_paste());
+        state.input(framed.as_bytes());
     });
-    let framed = paste_frame(text, bracketed);
-    with_state(hwnd, |s| {
-        if let Some(st) = s.borrow_mut().as_mut() {
-            st.input(framed.as_bytes());
-            redraw(hwnd);
-        }
-    });
+}
+
+fn clean_paste(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| matches!(c, '\t' | '\n') || !c.is_control())
+        .collect()
 }
 
 // ---------- Tests ----------
@@ -1340,6 +1589,17 @@ unsafe fn deliver_paste(hwnd: HWND, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_paste_normalizes_and_strips_controls_before_framing() {
+        let clean = clean_paste("첫 줄\r\n\x1b[201~둘째\r끝\t\x7f\u{0085}");
+        assert_eq!(clean, "첫 줄\n[201~둘째\n끝\t");
+        assert_eq!(
+            paste_frame(&clean, true),
+            "\x1b[200~첫 줄\n[201~둘째\n끝\t\x1b[201~"
+        );
+        assert!(clean_paste("\r").contains('\n'));
+    }
 
     #[test]
     fn selected_text_through_clipboard_memory() {

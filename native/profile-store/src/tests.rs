@@ -53,6 +53,53 @@ fn library_moves_validation_and_unknown_fields() {
 }
 
 #[test]
+fn shared_pin_monitor_and_batch_move_use_the_existing_store_format() {
+    let dir = scratch();
+    let store = HarborStore::open_fixture(&dir).unwrap();
+    let mut input = json!({
+        "name":"fixture A", "host":"TEST.invalid", "port":2222, "user":"fixture",
+        "auth":"password", "remember":true, "password":"generated-fixture"
+    });
+    let a = store.save_profile(&input).unwrap();
+    assert!(monitors_server(&a));
+    input["name"] = json!("fixture B");
+    input["monitor"] = json!(false);
+    let b = store.save_profile(&input).unwrap();
+    assert!(!monitors_server(&b));
+    let pin = host_key_id("TEST.invalid", 2222);
+    assert_eq!(pin, r#"["test.invalid",2222]"#);
+    assert_eq!(pin, host_key_id("test.invalid", 2222));
+    store.trust(&pin, "SHA256:old").unwrap();
+    assert!(store.trust(&pin, "SHA256:new").is_err());
+    assert!(store.forget_host_key(&pin, "SHA256:other").is_err());
+    assert!(store
+        .host_key(&host_key_id("test.invalid", 22))
+        .unwrap()
+        .is_none());
+    store.forget_host_key(&pin, "SHA256:old").unwrap();
+    assert!(store.host_key(&pin).unwrap().is_none());
+    store.trust(&pin, "SHA256:new").unwrap();
+
+    let x = a["id"].as_str().unwrap();
+    let y = b["id"].as_str().unwrap();
+    let dest = store.save_folder(None, "합성", "").unwrap();
+    assert!(store.move_profiles(&[x, "missing"], &dest).is_err());
+    assert_eq!(store.library().unwrap()["sessions"][0]["folderId"], "");
+    store.move_profiles(&[x, y], &dest).unwrap();
+    let result = store.read().unwrap();
+    for entry in result["sessions"].as_array().unwrap() {
+        assert_eq!(entry["folderId"], dest);
+        assert!(entry["secret"]
+            .as_str()
+            .is_some_and(|secret| !secret.is_empty()));
+    }
+    assert_eq!(result["sessions"][1]["monitor"], false);
+    assert_eq!(result["hosts"][pin], "SHA256:new");
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn malformed_file_is_never_replaced() {
     let dir = scratch();
     let path = dir.join("sessions.json");

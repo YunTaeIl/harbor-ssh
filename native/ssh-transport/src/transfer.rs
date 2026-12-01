@@ -9,7 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use russh_sftp::{client::SftpSession, protocol::FileAttributes};
+use russh_sftp::{
+    client::{error::Error as SftpError, RawSftpSession},
+    protocol::{File, FileAttributes, SftpHandle, StatusCode},
+};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -28,6 +31,75 @@ pub(crate) struct Plan<S> {
     pub entries: Vec<Entry<S>>,
     pub total: u64,
     pub report: TransferReport,
+}
+
+const MAX_FOLDER_DEPTH: usize = 64;
+const MAX_TRANSFER_ENTRIES: usize = 1_000_000;
+pub(crate) const MAX_DRAG_ENTRIES: usize = 100_000;
+
+fn check_depth(depth: usize) -> Result<(), String> {
+    if depth > MAX_FOLDER_DEPTH {
+        return Err("폴더가 64단계보다 깊어 전송할 수 없습니다.".into());
+    }
+    Ok(())
+}
+
+fn take_entry(remaining: &mut usize, message: &str) -> Result<(), String> {
+    *remaining = remaining.checked_sub(1).ok_or(message)?;
+    Ok(())
+}
+
+const TRANSFER_LIMIT: &str = "항목이 1,000,000개를 넘어 한 번에 전송할 수 없습니다.";
+const DRAG_LIMIT: &str =
+    "항목이 100,000개를 넘어 드래그로 내려받을 수 없습니다. 다운로드 버튼을 사용하세요.";
+
+pub(crate) async fn read_remote_dir(
+    session: &RawSftpSession,
+    path: &str,
+    remaining: &mut usize,
+    drag: bool,
+) -> Result<Vec<File>, String> {
+    let handle = session
+        .opendir(path)
+        .await
+        .map_err(|e| e.to_string())?
+        .handle;
+    let result = read_remote_pages(
+        session,
+        &handle,
+        remaining,
+        if drag { DRAG_LIMIT } else { TRANSFER_LIMIT },
+    )
+    .await;
+    let closed = session.close(&handle).await;
+    let entries = result?;
+    closed.map_err(|e| e.to_string())?;
+    Ok(entries)
+}
+
+async fn read_remote_pages(
+    session: &RawSftpSession,
+    handle: &SftpHandle,
+    remaining: &mut usize,
+    limit: &str,
+) -> Result<Vec<File>, String> {
+    let mut entries = Vec::new();
+    loop {
+        match session.readdir(handle).await {
+            Ok(page) => {
+                for entry in page.files {
+                    if !matches!(entry.filename.as_str(), "." | "..") {
+                        take_entry(remaining, limit)?;
+                        entries.push(entry);
+                    }
+                }
+            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                return Ok(entries)
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
 }
 
 impl<S> Plan<S> {
@@ -151,12 +223,14 @@ pub(crate) async fn scan_local(
     if kind.is_some() {
         return Ok(plan);
     }
-    let mut dirs = VecDeque::from([(root.to_path_buf(), PathBuf::new())]);
-    while let Some((dir, relative)) = dirs.pop_front() {
+    let mut remaining = MAX_TRANSFER_ENTRIES - 1;
+    let mut dirs = VecDeque::from([(root.to_path_buf(), PathBuf::new(), 1)]);
+    while let Some((dir, relative, depth)) = dirs.pop_front() {
         check(cancel)?;
         let mut reader = tokio::fs::read_dir(&dir).await.map_err(|e| e.to_string())?;
         while let Some(child) = reader.next_entry().await.map_err(|e| e.to_string())? {
             check(cancel)?;
+            take_entry(&mut remaining, TRANSFER_LIMIT)?;
             let name = child
                 .file_name()
                 .into_string()
@@ -174,7 +248,8 @@ pub(crate) async fn scan_local(
             };
             let rel = relative.join(name);
             if kind.is_none() {
-                dirs.push_back((path.clone(), rel.clone()));
+                check_depth(depth + 1)?;
+                dirs.push_back((path.clone(), rel.clone(), depth + 1));
             }
             plan.add(path, rel, kind)?;
         }
@@ -183,30 +258,32 @@ pub(crate) async fn scan_local(
 }
 
 pub(crate) async fn scan_remote(
-    s: &SftpSession,
+    s: &RawSftpSession,
     root: &str,
     cancel: &mut watch::Receiver<bool>,
 ) -> Result<Plan<String>, String> {
     let scan = async {
-        let attrs = s.symlink_metadata(root).await.map_err(|e| e.to_string())?;
+        let attrs = s.lstat(root).await.map_err(|e| e.to_string())?.attrs;
         let kind = remote_kind(&attrs)?.ok_or("일반 파일이나 폴더를 선택하세요.")?;
         let mut plan = Plan::new();
         plan.add(root.to_owned(), PathBuf::new(), kind)?;
         if kind.is_some() {
             return Ok(plan);
         }
-        let mut dirs = VecDeque::from([(root.to_owned(), PathBuf::new())]);
-        while let Some((dir, relative)) = dirs.pop_front() {
-            let entries = s.read_dir(dir.as_str()).await.map_err(|e| e.to_string())?;
+        let mut remaining = MAX_TRANSFER_ENTRIES - 1;
+        let mut dirs = VecDeque::from([(root.to_owned(), PathBuf::new(), 1)]);
+        while let Some((dir, relative, depth)) = dirs.pop_front() {
+            let entries = read_remote_dir(s, &dir, &mut remaining, false).await?;
             let mut seen = HashSet::new();
             for entry in entries {
-                let name = entry.file_name();
+                let name = entry.filename;
                 windows_name(&name)?;
                 let path = remote_join(&dir, &name);
                 let attrs = s
-                    .symlink_metadata(path.as_str())
+                    .lstat(path.as_str())
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| e.to_string())?
+                    .attrs;
                 let Some(kind) = remote_kind(&attrs)? else {
                     plan.report.skipped += 1;
                     continue;
@@ -216,7 +293,8 @@ pub(crate) async fn scan_remote(
                 }
                 let rel = relative.join(name);
                 if kind.is_none() {
-                    dirs.push_back((path.clone(), rel.clone()));
+                    check_depth(depth + 1)?;
+                    dirs.push_back((path.clone(), rel.clone(), depth + 1));
                 }
                 plan.add(path, rel, kind)?;
             }

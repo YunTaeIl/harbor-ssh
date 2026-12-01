@@ -14,6 +14,12 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const MAX_JSON_BYTES: u64 = 64 * 1024;
 const FILE_NAME: &str = "download-directory.json";
+const RECENT_FILE: &str = "recent-sessions.json";
+const LIBRARY_WIDTH_FILE: &str = "library-tree-width.json";
+const LOCAL_SHELL_FILE: &str = "local-shell.json";
+const TERMINAL_CONTRAST_FILE: &str = "terminal-contrast.json";
+const TERMINAL_PALETTE_FILE: &str = "terminal-colors.json";
+const RECENT_LIMIT: usize = 50;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -29,12 +35,90 @@ pub fn save_download_folder(path: &Path) -> Result<(), String> {
     save_to_dir(&dir, path)
 }
 
+pub fn recent_sessions() -> Vec<String> {
+    app_dir()
+        .and_then(|dir| read_preference(&dir, RECENT_FILE))
+        .and_then(|value| value.as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+        .take(RECENT_LIMIT)
+        .collect()
+}
+
+pub fn remember_session(id: &str) {
+    let Some(dir) = app_dir() else { return };
+    let mut recent = recent_sessions();
+    if recent.first().is_some_and(|first| first == id) {
+        return;
+    }
+    recent.retain(|previous| previous != id);
+    recent.insert(0, id.to_owned());
+    recent.truncate(RECENT_LIMIT);
+    let _ = write_preference(&dir, RECENT_FILE, &serde_json::json!(recent));
+}
+
+pub fn library_tree_width() -> i32 {
+    app_dir()
+        .and_then(|dir| read_preference(&dir, LIBRARY_WIDTH_FILE))
+        .and_then(|width| width.as_i64())
+        .unwrap_or(228)
+        .clamp(155, 540) as i32
+}
+
+pub fn save_library_tree_width(width: i32) {
+    if let Some(dir) = app_dir() {
+        let _ = write_preference(
+            &dir,
+            LIBRARY_WIDTH_FILE,
+            &serde_json::json!(width.clamp(155, 540)),
+        );
+    }
+}
+
 fn app_dir() -> Option<PathBuf> {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     if !local.is_absolute() {
         return None;
     }
     Some(local.join("Harbor SSH").join("native"))
+}
+
+pub fn local_powershell() -> bool {
+    app_dir()
+        .and_then(|dir| read_preference(&dir, LOCAL_SHELL_FILE))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn save_local_powershell(powershell: bool) -> Result<(), String> {
+    let dir =
+        app_dir().ok_or_else(|| "Windows 사용자 설정 폴더를 찾을 수 없습니다.".to_string())?;
+    write_preference(&dir, LOCAL_SHELL_FILE, &serde_json::json!(powershell))
+}
+
+pub fn terminal_contrast() -> bool {
+    app_dir()
+        .and_then(|dir| read_preference(&dir, TERMINAL_CONTRAST_FILE))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true)
+}
+
+pub fn save_terminal_contrast(enabled: bool) -> Result<(), String> {
+    let dir =
+        app_dir().ok_or_else(|| "Windows 사용자 설정 폴더를 찾을 수 없습니다.".to_string())?;
+    write_preference(&dir, TERMINAL_CONTRAST_FILE, &serde_json::json!(enabled))
+}
+
+pub fn terminal_palette() -> Option<serde_json::Value> {
+    read_preference(&app_dir()?, TERMINAL_PALETTE_FILE)
+}
+
+pub fn save_terminal_palette(value: &serde_json::Value) -> Result<(), String> {
+    let dir =
+        app_dir().ok_or_else(|| "Windows 사용자 설정 폴더를 찾을 수 없습니다.".to_string())?;
+    write_preference(&dir, TERMINAL_PALETTE_FILE, value)
 }
 
 fn validate_target(path: &Path) -> Result<(), String> {
@@ -49,7 +133,14 @@ fn validate_target(path: &Path) -> Result<(), String> {
 }
 
 fn load_from_dir(dir: &Path) -> Option<PathBuf> {
-    let file_path = dir.join(FILE_NAME);
+    let stored = read_preference(dir, FILE_NAME)?;
+    let path = PathBuf::from(stored.as_str()?);
+    // The persisted destination can be on a disconnected drive.
+    path.is_absolute().then_some(path)
+}
+
+fn read_preference(dir: &Path, name: &str) -> Option<serde_json::Value> {
+    let file_path = dir.join(name);
     let meta = fs::metadata(&file_path).ok()?;
     if !meta.is_file() || meta.len() > MAX_JSON_BYTES {
         return None;
@@ -60,14 +151,7 @@ fn load_from_dir(dir: &Path) -> Option<PathBuf> {
     if buf.len() as u64 > MAX_JSON_BYTES {
         return None;
     }
-    let text = std::str::from_utf8(&buf).ok()?;
-    let stored: String = serde_json::from_str(text).ok()?;
-    let path = PathBuf::from(stored);
-    if !path.is_absolute() {
-        return None;
-    }
-    // An offline or disconnected destination must not silently redirect the transfer.
-    Some(path)
+    serde_json::from_slice(&buf).ok()
 }
 
 fn save_to_dir(dir: &Path, path: &Path) -> Result<(), String> {
@@ -75,7 +159,11 @@ fn save_to_dir(dir: &Path, path: &Path) -> Result<(), String> {
     let path_str = path
         .to_str()
         .ok_or_else(|| "path is not valid Unicode".to_string())?;
-    let json = serde_json::to_string(path_str).map_err(|e| e.to_string())?;
+    write_preference(dir, FILE_NAME, &serde_json::json!(path_str))
+}
+
+fn write_preference(dir: &Path, name: &str, value: &serde_json::Value) -> Result<(), String> {
+    let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
     let bytes = json.as_bytes();
     if bytes.len() as u64 > MAX_JSON_BYTES {
         return Err("serialized path exceeds size limit".to_string());
@@ -85,9 +173,9 @@ fn save_to_dir(dir: &Path, path: &Path) -> Result<(), String> {
 
     let pid = std::process::id();
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!("{FILE_NAME}.{pid}.{seq}.tmp");
+    let tmp_name = format!("{name}.{pid}.{seq}.tmp");
     let tmp_path = dir.join(tmp_name);
-    let final_path = dir.join(FILE_NAME);
+    let final_path = dir.join(name);
 
     let mut tmp: File = OpenOptions::new()
         .create_new(true)

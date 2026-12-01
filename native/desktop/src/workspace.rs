@@ -7,17 +7,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 use windows_sys::core::w;
-use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{GetStockObject, HBRUSH, LTGRAY_BRUSH};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    ClientToScreen, GetStockObject, ScreenToClient, HBRUSH, LTGRAY_BRUSH,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{NMHDR, TCN_SELCHANGE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+#[path = "preset_shortcut.rs"]
+mod preset_shortcut;
 #[path = "workspace_actions.rs"]
 mod workspace_actions;
+#[path = "workspace_broadcast.rs"]
+mod workspace_broadcast;
 #[path = "workspace_chrome.rs"]
 mod workspace_chrome;
 #[path = "workspace_dialog.rs"]
@@ -40,18 +46,22 @@ const LIBRARY_CONNECT: u16 = 4301;
 const PANE_FOCUSED: u16 = 4302;
 const LIBRARY_CHANGED: u16 = 4303;
 const PANE_STATUS: u16 = 4304;
+pub(crate) const OPEN_LIBRARY: u16 = 4401;
 const LAYOUT_ONE: u16 = 4411;
 const LAYOUT_COLUMNS: u16 = 4412;
 const LAYOUT_ROWS: u16 = 4413;
 const LAYOUT_FOUR: u16 = 4414;
 const TAB_DETACH: u16 = 4415;
 const TAB_DOCK: u16 = 4416;
-const SIDEBAR: u16 = 4417;
 const TAB_MOVE_TO: u16 = 4418;
 const PANE_STATUS_DETAIL: u16 = 4419;
+const TOGGLE_SIDE_PANEL: u16 = 4420;
 const MIN_WIDTH: i32 = 790;
 const MIN_HEIGHT: i32 = 530;
 const SIDEBAR_DEFAULT: i32 = 220;
+pub(super) const FILE_WIDTH_DEFAULT: i32 = 300;
+pub(crate) const PANE_SERVICES_CHANGED: u16 = 4305;
+pub(crate) const PANE_METRICS_CHANGED: u16 = 4306;
 static SIDEBAR_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
@@ -63,7 +73,7 @@ struct SidebarPrefs {
 impl Default for SidebarPrefs {
     fn default() -> Self {
         Self {
-            open: false,
+            open: true,
             width: SIDEBAR_DEFAULT,
         }
     }
@@ -142,12 +152,15 @@ struct Desk {
     chrome: Option<Chrome>,
     library: HWND,
     sidebar: HWND,
-    sidebar_profiles: Vec<(String, String)>,
     library_open: bool,
+    local: HWND,
+    local_open: bool,
+    powershell: bool,
     closing: bool,
     layout: Layout,
     tabs: Vec<Tab>,
     panels: Value,
+    broadcast: Option<workspace_broadcast::Broadcast>,
 }
 
 impl Desk {
@@ -157,18 +170,28 @@ impl Desk {
             chrome: None,
             library: null_mut(),
             sidebar: null_mut(),
-            sidebar_profiles: Vec::new(),
-            library_open: true,
+            library_open: false,
+            local: null_mut(),
+            local_open: true,
+            powershell: crate::services_preferences::local_powershell(),
             closing: false,
             layout: Layout::default(),
             tabs: Vec::new(),
-            panels: json!({"sideOpen":sidebar.open,"sideWidth":sidebar.width,"fileWidth":460}),
+            broadcast: None,
+            panels: json!({"sideOpen":sidebar.open,"sideWidth":sidebar.width,"fileWidth":FILE_WIDTH_DEFAULT}),
         }
     }
 
     fn active(&self) -> Option<&Tab> {
-        let id = self.layout.active?;
+        let id = self.active_id()?;
         self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    fn active_id(&self) -> Option<TabId> {
+        self.broadcast
+            .as_ref()
+            .and_then(|broadcast| broadcast.focus)
+            .or(self.layout.active)
     }
 
     fn tab_ids(&self) -> Vec<TabId> {
@@ -178,8 +201,32 @@ impl Desk {
     fn remove(&mut self, id: TabId) {
         self.tabs.retain(|tab| tab.id != id);
         self.layout.remove(id, &self.tab_ids());
+        if let Some(mode) = self.broadcast.as_mut() {
+            mode.excluded.remove(&id);
+            if mode.focus == Some(id) {
+                mode.focus = self.layout.active;
+            }
+        }
         if self.tabs.is_empty() {
-            self.library_open = true;
+            self.library_open = false;
+            self.local_open = true;
+            self.broadcast = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidePage {
+    Sessions,
+    Sftp,
+}
+
+impl SidePage {
+    fn get(panels: &Value) -> Self {
+        if panels["sidePage"].as_str() == Some("sftp") {
+            Self::Sftp
+        } else {
+            Self::Sessions
         }
     }
 }
@@ -218,6 +265,27 @@ fn edit_desk<R>(hwnd: HWND, edit: impl FnOnce(&mut Desk) -> R) -> Option<R> {
     })
 }
 
+pub unsafe fn record_opened(pane: HWND) {
+    if let Some(current) = desk(GetAncestor(pane, GA_ROOT)) {
+        if let Some(tab) = current.tabs.iter().find(|tab| tab.hwnd == pane) {
+            crate::services_preferences::remember_session(&tab.profile_id);
+        }
+    }
+}
+
+pub unsafe fn broadcast_targets(pane: HWND) -> Option<Vec<HWND>> {
+    let current = desk(GetAncestor(pane, GA_ROOT))?;
+    let mode = current.broadcast?;
+    current.tabs.iter().any(|tab| tab.hwnd == pane).then(|| {
+        current
+            .tabs
+            .into_iter()
+            .filter(|tab| !mode.excluded.contains(&tab.id) && crate::pane_is_connected(tab.hwnd))
+            .map(|tab| tab.hwnd)
+            .collect()
+    })
+}
+
 fn remember_sidebar(hwnd: HWND) {
     let prefs = HUB.with(|hub| {
         let mut hub = hub.borrow_mut();
@@ -237,18 +305,14 @@ fn sidebar_width(width: i32, client_width: i32) -> i32 {
 
 pub unsafe fn file_width(pane: HWND) -> Option<i32> {
     let hwnd = GetAncestor(pane, GA_ROOT);
-    let width = HUB.with(|hub| {
-        let hub = hub.borrow();
-        hub.windows.iter().find(|desk| desk.hwnd == hwnd)?.panels["fileWidth"].as_i64()
-    })?;
-    i32::try_from(width).ok().filter(|width| *width >= 220)
+    desk(hwnd).map(|current| preferred_file_width(&current))
 }
 
-pub unsafe fn note_file_width(pane: HWND, client_width: i32) {
-    if client_width >= 220 {
-        let hwnd = GetAncestor(pane, GA_ROOT);
-        edit_desk(hwnd, |desk| desk.panels["fileWidth"] = json!(client_width));
-    }
+fn preferred_file_width(current: &Desk) -> i32 {
+    current.panels["fileWidth"]
+        .as_i64()
+        .unwrap_or(i64::from(FILE_WIDTH_DEFAULT))
+        .clamp(220, 4096) as i32
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -279,16 +343,30 @@ unsafe fn client_dimensions(hwnd: HWND) -> (i32, i32) {
 
 unsafe fn client_area(hwnd: HWND, desk: &Desk) -> (i32, i32, i32) {
     let (width, height) = client_dimensions(hwnd);
-    if desk.library_open {
-        return (0, 0, height);
-    }
     let prefs = SidebarPrefs::from_panels(&desk.panels);
-    let side = if prefs.open {
-        sidebar_width(prefs.width, width)
-    } else {
+    let panel = if !prefs.open {
         0
+    } else if SidePage::get(&desk.panels) == SidePage::Sftp {
+        let minimum = crate::services_ui::from_dip(hwnd, 220);
+        let maximum = (width - RAIL_WIDTH - workspace_geometry::GUTTER - 310).max(minimum);
+        crate::services_ui::from_dip(hwnd, preferred_file_width(desk)).clamp(minimum, maximum)
+    } else {
+        sidebar_width(prefs.width, width - RAIL_WIDTH)
     };
-    (side, width - side, (height - STATUS_HEIGHT).max(0))
+    let left = RAIL_WIDTH + panel + i32::from(panel > 0) * workspace_geometry::GUTTER;
+    (left, (width - left).max(0), (height - STATUS_HEIGHT).max(0))
+}
+
+unsafe fn update_metrics(current: &Desk, chrome: Chrome) -> bool {
+    if let Some(text) = current
+        .active()
+        .and_then(|tab| crate::services_ui::metrics_label(tab.hwnd))
+    {
+        SetWindowTextW(chrome.metrics, wide(&text).as_ptr());
+        true
+    } else {
+        false
+    }
 }
 
 unsafe fn pane_status(hwnd: HWND) -> String {
@@ -306,7 +384,10 @@ unsafe fn pane_status(hwnd: HWND) -> String {
 }
 
 unsafe fn update_status(current: &Desk, chrome: Chrome) {
-    if let Some(tab) = current.active().filter(|_| !current.library_open) {
+    if let Some(tab) = current
+        .active()
+        .filter(|_| !current.library_open && !current.local_open)
+    {
         let text = pane_status(tab.hwnd);
         SetWindowTextW(chrome.status, wide(&text).as_ptr());
         ShowWindow(chrome.status, SW_SHOWNA);
@@ -315,45 +396,17 @@ unsafe fn update_status(current: &Desk, chrome: Chrome) {
     }
 }
 
-unsafe fn refresh_sidebar(hwnd: HWND) {
-    let Some(current) = desk(hwnd) else { return };
-    if current.sidebar.is_null() {
-        return;
-    }
-    let Ok(store) = crate::connection::store() else {
-        return;
-    };
-    let Ok(library) = store.library() else { return };
-    let profiles: Vec<_> = library["sessions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|profile| {
-            Some((
-                profile["id"].as_str()?.to_owned(),
-                profile["name"].as_str()?.to_owned(),
-            ))
-        })
-        .collect();
-    SendMessageW(current.sidebar, LB_RESETCONTENT, 0, 0);
-    let mut committed = Vec::new();
-    for (id, label) in profiles {
-        let title = wide(&label);
-        if SendMessageW(current.sidebar, LB_ADDSTRING, 0, title.as_ptr() as LPARAM) >= 0 {
-            committed.push((id, label));
-        }
-    }
-    edit_desk(hwnd, |desk| desk.sidebar_profiles = committed);
-}
-
 unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
     let Some(current) = desk(hwnd) else { return };
     let Some(chrome) = current.chrome else { return };
     let (width, height) = client_dimensions(hwnd);
-    let active_index = current
-        .layout
-        .active
-        .and_then(|id| current.tabs.iter().position(|tab| tab.id == id));
+    let active_index = if current.local_open || current.library_open {
+        None
+    } else {
+        current
+            .active_id()
+            .and_then(|id| current.tabs.iter().position(|tab| tab.id == id))
+    };
     if rebuild_tabs {
         let titles: Vec<_> = current
             .tabs
@@ -364,13 +417,31 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
     } else {
         chrome.select(active_index);
     }
-    chrome.availability(current.layout.active.is_some());
+    chrome.availability(current.active_id().is_some());
+    chrome.broadcast(!current.tabs.is_empty(), current.broadcast.is_some());
     if IsIconic(hwnd) != 0 {
         return;
     }
     chrome.layout(width);
     let (side, terminal_width, body_height) = client_area(hwnd, &current);
-    chrome.sidebar(!current.tabs.is_empty(), side > 0);
+    let side_open = side > RAIL_WIDTH;
+    let sftp = SidePage::get(&current.panels) == SidePage::Sftp;
+    let active = current.active();
+    let panel_right = side - workspace_geometry::GUTTER;
+    let dock =
+        (side_open && sftp && active.is_some_and(|tab| crate::services_ui::is_expanded(tab.hwnd)))
+            .then_some(RECT {
+                left: RAIL_WIDTH,
+                top: TOP_HEIGHT,
+                right: panel_right,
+                bottom: body_height,
+            });
+    chrome.shell(
+        current.powershell,
+        current.local_open && !current.library_open,
+    );
+    chrome.terminal_contrast(crate::terminal_contrast::enabled());
+    chrome.side_navigation(current.broadcast.is_none(), side_open, sftp);
     MoveWindow(
         chrome.status,
         6,
@@ -380,12 +451,22 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
         1,
     );
     update_status(&current, chrome);
+    if current.broadcast.is_some() {
+        ShowWindow(current.library, SW_HIDE);
+        ShowWindow(current.sidebar, SW_HIDE);
+        ShowWindow(current.local, SW_HIDE);
+        ShowWindow(chrome.sftp_hint, SW_HIDE);
+        ShowWindow(chrome.metrics, SW_HIDE);
+        workspace_broadcast::display(&current, width, body_height, focus);
+        return;
+    }
+    workspace_broadcast::clear(hwnd);
     if current.library_open {
         MoveWindow(
             current.library,
-            0,
+            side,
             TOP_HEIGHT,
-            width,
+            terminal_width,
             (height - TOP_HEIGHT).max(0),
             1,
         );
@@ -393,18 +474,70 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
     } else {
         ShowWindow(current.library, SW_HIDE);
     }
-    if side > 0 {
+    if current.local_open && !current.library_open {
+        MoveWindow(
+            current.local,
+            side,
+            TOP_HEIGHT,
+            terminal_width,
+            (height - TOP_HEIGHT).max(0),
+            1,
+        );
+        ShowWindow(current.local, SW_SHOWNA);
+    } else {
+        ShowWindow(current.local, SW_HIDE);
+    }
+    if side_open && !sftp {
+        let metrics = update_metrics(&current, chrome);
+        let metrics_height = if metrics {
+            crate::metrics_view::HEIGHT + 12
+        } else {
+            0
+        };
+        if metrics {
+            MoveWindow(
+                chrome.metrics,
+                RAIL_WIDTH + 8,
+                body_height - metrics_height + 5,
+                (panel_right - RAIL_WIDTH - 16).max(0),
+                metrics_height - 6,
+                1,
+            );
+        }
+        ShowWindow(chrome.metrics, if metrics { SW_SHOWNA } else { SW_HIDE });
         MoveWindow(
             current.sidebar,
-            0,
+            RAIL_WIDTH,
             TOP_HEIGHT,
-            (side - workspace_geometry::GUTTER).max(0),
-            (body_height - TOP_HEIGHT).max(0),
+            (panel_right - RAIL_WIDTH).max(0),
+            (body_height - TOP_HEIGHT - metrics_height).max(0),
             1,
         );
         ShowWindow(current.sidebar, SW_SHOWNA);
     } else {
         ShowWindow(current.sidebar, SW_HIDE);
+        ShowWindow(chrome.metrics, SW_HIDE);
+    }
+    if side_open && sftp && dock.is_none() {
+        let hint = if active.is_some_and(|tab| crate::pane_is_connected(tab.hwnd)) {
+            "SFTP 탭을 다시 누르면 원격 파일을 엽니다."
+        } else if active.is_some() {
+            "SSH 연결이 완료되면 원격 파일을 볼 수 있습니다."
+        } else {
+            "세션 탭에서 SSH에 연결하면 원격 파일을 볼 수 있습니다."
+        };
+        crate::library_ui::win::set_text(chrome.sftp_hint, hint);
+        MoveWindow(
+            chrome.sftp_hint,
+            RAIL_WIDTH + 12,
+            TOP_HEIGHT + 17,
+            (panel_right - RAIL_WIDTH - 24).max(0),
+            72,
+            1,
+        );
+        ShowWindow(chrome.sftp_hint, SW_SHOWNA);
+    } else {
+        ShowWindow(chrome.sftp_hint, SW_HIDE);
     }
 
     let panes = client_panes(
@@ -414,6 +547,8 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
         current.layout.ratios,
     );
     for tab in &current.tabs {
+        let active = Some(tab.id) == current.layout.active;
+        crate::services_ui::set_active(tab.hwnd, active, dock, sftp);
         if let Some(index) = current
             .layout
             .slots
@@ -421,7 +556,11 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
             .position(|slot| *slot == Some(tab.id))
         {
             let rect = panes[index];
-            if !current.library_open && rect.right > rect.left && rect.bottom > rect.top {
+            if !current.library_open
+                && !current.local_open
+                && rect.right > rect.left
+                && rect.bottom > rect.top
+            {
                 MoveWindow(
                     tab.hwnd,
                     side + rect.left,
@@ -431,16 +570,16 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
                     1,
                 );
                 ShowWindow(tab.hwnd, SW_SHOWNA);
-                crate::services_ui::set_active(tab.hwnd, true);
                 continue;
             }
         }
-        crate::services_ui::set_active(tab.hwnd, false);
         ShowWindow(tab.hwnd, SW_HIDE);
     }
     if focus {
         if current.library_open {
             SetFocus(current.library);
+        } else if current.local_open {
+            SetFocus(current.local);
         } else if let Some(active) = current.active() {
             SetFocus(active.hwnd);
         }
@@ -452,8 +591,12 @@ unsafe fn select(hwnd: HWND, id: TabId, focus: bool) {
         if desk.closing || !desk.tabs.iter().any(|tab| tab.id == id) {
             return false;
         }
-        let needs_render = desk.library_open || desk.layout.active != Some(id);
+        if let Some(mode) = desk.broadcast.as_mut() {
+            return mode.focus.replace(id) != Some(id);
+        }
+        let needs_render = desk.library_open || desk.local_open || desk.layout.active != Some(id);
         desk.library_open = false;
+        desk.local_open = false;
         desk.layout.place(id, None);
         needs_render
     });
@@ -508,7 +651,11 @@ unsafe fn attach(
             label: label.to_owned(),
         });
         desk.layout.place(id, None);
+        if let Some(mode) = desk.broadcast.as_mut() {
+            mode.focus = Some(id);
+        }
         desk.library_open = false;
+        desk.local_open = false;
         true
     });
     if attached != Some(true) {
@@ -517,6 +664,92 @@ unsafe fn attach(
     }
     render(hwnd, !restored, true);
     Ok(id)
+}
+
+unsafe fn close_tab(hwnd: HWND, id: TabId) {
+    if let Some(tab) =
+        desk(hwnd).and_then(|window| window.tabs.into_iter().find(|tab| tab.id == id))
+    {
+        edit_desk(hwnd, |window| window.remove(id));
+        DestroyWindow(tab.hwnd);
+        render(hwnd, true, true);
+    }
+}
+
+unsafe fn tab_context(hwnd: HWND, source: HWND, at: LPARAM) -> bool {
+    let Some(current) = desk(hwnd) else {
+        return false;
+    };
+    let Some(chrome) = current.chrome.filter(|chrome| chrome.tab == source) else {
+        return false;
+    };
+    let mut point = POINT {
+        x: at as i16 as i32,
+        y: (at >> 16) as i16 as i32,
+    };
+    let index = if at == -1 {
+        chrome.selection().filter(|index| {
+            if let Some(rect) = chrome.tab_bounds(*index) {
+                point = POINT {
+                    x: rect.left + 12,
+                    y: rect.bottom,
+                };
+                ClientToScreen(source, &mut point) != 0
+            } else {
+                false
+            }
+        })
+    } else {
+        let mut local = point;
+        ScreenToClient(source, &mut local);
+        chrome.hit_tab(local.x, local.y)
+    };
+    let Some(tab) = index.and_then(|index| current.tabs.get(index)).cloned() else {
+        return true;
+    };
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return true;
+    }
+    for (id, caption) in [(1, "탭 복제"), (2, "재연결"), (3, "탭 닫기")] {
+        AppendMenuW(menu, MF_STRING, id, wide(caption).as_ptr());
+    }
+    let chosen = TrackPopupMenuEx(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        point.x,
+        point.y,
+        hwnd,
+        null(),
+    );
+    DestroyMenu(menu);
+    if !desk(hwnd).is_some_and(|window| window.tabs.iter().any(|item| item.id == tab.id)) {
+        return true;
+    }
+    let result = match chosen {
+        1 => {
+            let (path, folded) = crate::pane_files(tab.hwnd);
+            attach(hwnd, &tab.profile_id, &tab.label, None, false).map(|id| {
+                if let Some(created) =
+                    desk(hwnd).and_then(|window| window.tabs.into_iter().find(|item| item.id == id))
+                {
+                    crate::restore_pane_files(created.hwnd, &path, folded);
+                }
+            })
+        }
+        2 => crate::reconnect_pane(tab.hwnd, &tab.profile_id),
+        3 => {
+            close_tab(hwnd, tab.id);
+            Ok(())
+        }
+        _ => Ok(()),
+    };
+    if let Err(error) = result {
+        if !error.is_empty() {
+            notify(hwnd, &error);
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -601,6 +834,7 @@ unsafe fn move_tab(
         };
         target.layout.place(id, slot);
         target.library_open = false;
+        target.local_open = false;
         true
     });
     if !committed {
@@ -659,6 +893,7 @@ unsafe fn open_window(bounds: Option<Bounds>) -> Result<HWND, String> {
             GetLastError()
         ));
     }
+    crate::theme::window(hwnd);
     let chrome = match Chrome::create(hwnd) {
         Ok(chrome) => chrome,
         Err(reason) => {
@@ -666,32 +901,19 @@ unsafe fn open_window(bounds: Option<Bounds>) -> Result<HWND, String> {
             return Err(reason);
         }
     };
-    let library = crate::library_ui::create(hwnd, store);
-    let sidebar = CreateWindowExW(
-        WS_EX_CLIENTEDGE,
-        w!("LISTBOX"),
-        null(),
-        WS_CHILD | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32,
-        0,
-        0,
-        0,
-        0,
-        hwnd,
-        SIDEBAR as usize as HMENU,
-        instance,
-        null(),
-    );
-    if library.is_null() || sidebar.is_null() {
+    let library = crate::library_ui::create(hwnd, store.clone());
+    let sidebar = crate::library_ui::create_compact(hwnd, store);
+    let local = crate::create_window_for(hwnd, None);
+    if library.is_null() || sidebar.is_null() || local.is_null() {
         DestroyWindow(hwnd);
-        return Err("보관함 화면을 열 수 없습니다.".into());
+        return Err("세션 보관함 또는 로컬 터미널을 열 수 없습니다.".into());
     }
     edit_desk(hwnd, |desk| {
         desk.chrome = Some(chrome);
         desk.library = library;
         desk.sidebar = sidebar;
+        desk.local = local;
     });
-    SendMessageW(sidebar, WM_SETFONT, crate::fonts::ui_font() as usize, 1);
-    refresh_sidebar(hwnd);
     if let Some(bounds) = bounds {
         restore_bounds(hwnd, bounds);
     }
@@ -699,6 +921,9 @@ unsafe fn open_window(bounds: Option<Bounds>) -> Result<HWND, String> {
         ShowWindow(hwnd, SW_SHOWNORMAL);
     }
     render(hwnd, true, true);
+    if let Some(desk) = desk(hwnd) {
+        crate::start_local_shell(local, desk.powershell, false);
+    }
     Ok(hwnd)
 }
 
@@ -744,9 +969,40 @@ unsafe fn close_window(hwnd: HWND) {
     }
 }
 
+pub(super) unsafe fn confirm_ssh_close(hwnd: HWND, connected: usize) -> bool {
+    crate::session_close_dialog::confirm(hwnd, connected)
+}
+
+unsafe fn request_close(hwnd: HWND) {
+    if IsWindowEnabled(hwnd) == 0 {
+        return;
+    }
+    let (main, connected) = HUB.with(|hub| {
+        let hub = hub.borrow();
+        let connected = hub
+            .windows
+            .iter()
+            .filter(|desk| !desk.closing && (hwnd == hub.main || desk.hwnd == hwnd))
+            .flat_map(|desk| desk.tabs.iter())
+            .filter(|tab| crate::pane_is_connected(tab.hwnd))
+            .count();
+        (hub.main, connected)
+    });
+    if connected == 0 {
+        close_window(hwnd);
+    } else if confirm_ssh_close(hwnd, connected) && IsWindow(hwnd) != 0 {
+        if hwnd == main {
+            close_window(hwnd);
+        } else {
+            edit_desk(hwnd, |desk| desk.closing = true);
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
 unsafe fn connect_from_library(hwnd: HWND, library: HWND) {
     let Some(current) = desk(hwnd) else { return };
-    if library != current.library {
+    if library != current.library && library != current.sidebar {
         return;
     }
     let Some(id) = crate::library_ui::take_selection(library) else {
@@ -770,16 +1026,71 @@ unsafe fn connect_from_library(hwnd: HWND, library: HWND) {
             notify(hwnd, &reason);
         }
     }
-    let windows = HUB.with(|hub| {
+}
+
+unsafe fn show_local(hwnd: HWND, powershell: Option<bool>) -> Result<(), String> {
+    if desk(hwnd).is_some_and(|desk| desk.broadcast.is_some()) {
+        workspace_broadcast::toggle(hwnd);
+    }
+    if let Some((pane, shell)) = edit_desk(hwnd, |desk| {
+        desk.local_open = true;
+        desk.library_open = false;
+        if let Some(value) = powershell {
+            desk.powershell = value;
+        }
+        (desk.local, desk.powershell)
+    }) {
+        render(hwnd, true, false);
+        crate::start_local_shell(pane, shell, powershell.is_some());
+        if powershell.is_some() {
+            crate::services_preferences::save_local_powershell(shell)?;
+        }
+    }
+    Ok(())
+}
+
+unsafe fn switch_side_page(hwnd: HWND, page: SidePage, toggle: bool) {
+    let Some((open, pane)) = edit_desk(hwnd, |desk| {
+        let open = !toggle
+            || !SidebarPrefs::from_panels(&desk.panels).open
+            || SidePage::get(&desk.panels) != page;
+        desk.panels["sideOpen"] = json!(open);
+        desk.panels["sidePage"] = json!(if page == SidePage::Sftp {
+            "sftp"
+        } else {
+            "sessions"
+        });
+        (open, desk.active().map(|tab| tab.hwnd))
+    }) else {
+        return;
+    };
+    if open && page == SidePage::Sftp {
+        if let Some(pane) = pane.filter(|pane| !crate::services_ui::is_expanded(*pane)) {
+            crate::open_pane_services(pane);
+        }
+    }
+    remember_sidebar(hwnd);
+    render(hwnd, false, false);
+}
+
+unsafe fn toggle_terminal_contrast() -> Result<(), String> {
+    let old = crate::terminal_contrast::enabled();
+    let result = crate::terminal_contrast::set_enabled(!old);
+    let current = crate::terminal_contrast::enabled();
+    let controls = HUB.with(|hub| {
         hub.borrow()
             .windows
             .iter()
-            .map(|desk| desk.hwnd)
+            .filter_map(|desk| desk.chrome)
             .collect::<Vec<_>>()
     });
-    for hwnd in windows {
-        refresh_sidebar(hwnd);
+    for chrome in controls {
+        chrome.terminal_contrast(current);
     }
+    if result.is_ok() {
+        crate::redraw_terminal_colors();
+    }
+    result
 }
 
 unsafe fn detach_current(hwnd: HWND) -> Result<(), String> {
@@ -817,8 +1128,27 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
             Ok(())
         }
         LIBRARY_CHANGED => {
-            if desk(hwnd).is_some_and(|desk| desk.library == child) {
-                refresh_sidebar(hwnd);
+            if let Some(current) = desk(hwnd).filter(|desk| desk.library == child) {
+                if let Ok(data) = crate::connection::store()
+                    .and_then(|store| store.library().map_err(|error| error.to_string()))
+                {
+                    let profiles = data["sessions"].as_array().into_iter().flatten();
+                    for profile in profiles {
+                        for tab in current
+                            .tabs
+                            .iter()
+                            .filter(|t| profile["id"] == t.profile_id)
+                        {
+                            crate::update_pane_monitoring(
+                                tab.hwnd,
+                                harbor_profile_store::monitors_server(profile),
+                            );
+                        }
+                    }
+                    if let Some(chrome) = current.chrome {
+                        update_metrics(&current, chrome);
+                    }
+                }
             }
             Ok(())
         }
@@ -829,6 +1159,23 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
                     .filter(|_| current.active().is_some_and(|tab| tab.hwnd == child))
                 {
                     update_status(&current, chrome);
+                }
+            }
+            Ok(())
+        }
+        PANE_SERVICES_CHANGED => {
+            if desk(hwnd).is_some_and(|desk| desk.active().is_some_and(|tab| tab.hwnd == child)) {
+                render(hwnd, false, false);
+            }
+            Ok(())
+        }
+        PANE_METRICS_CHANGED => {
+            if let Some(current) = desk(hwnd) {
+                if let Some(chrome) = current.chrome.filter(|chrome| {
+                    IsWindowVisible(chrome.metrics) != 0
+                        && current.active().is_some_and(|tab| tab.hwnd == child)
+                }) {
+                    update_metrics(&current, chrome);
                 }
             }
             Ok(())
@@ -846,18 +1193,32 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
             workspace_actions::dispatch(hwnd);
             Ok(())
         }
-        CMD_LIBRARY => {
+        OPEN_LIBRARY => {
             let Some(current) = desk(hwnd) else {
                 return true;
             };
-            let open = current.tabs.is_empty() || !current.library_open;
+            if current.broadcast.is_some() {
+                workspace_broadcast::toggle(hwnd);
+            }
+            let open = !current.library_open;
             edit_desk(hwnd, |desk| desk.library_open = open);
             if open {
                 crate::library_ui::refresh(current.library);
-            } else {
-                refresh_sidebar(hwnd);
             }
             render(hwnd, true, false);
+            Ok(())
+        }
+        CMD_LOCAL => show_local(hwnd, None),
+        CMD_POWERSHELL => {
+            let powershell = desk(hwnd).is_some_and(|desk| !desk.powershell);
+            show_local(hwnd, Some(powershell))
+        }
+        CMD_SIDE_SESSIONS => {
+            switch_side_page(hwnd, SidePage::Sessions, true);
+            Ok(())
+        }
+        CMD_SIDE_SFTP | CMD_SERVICES => {
+            switch_side_page(hwnd, SidePage::Sftp, id == CMD_SIDE_SFTP);
             Ok(())
         }
         CMD_NEW => open_window(None).map(|_| ()),
@@ -921,7 +1282,11 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
             Ok(())
         }
         CMD_BROADCAST => {
-            workspace_actions::show(hwnd, Kind::Broadcast);
+            workspace_broadcast::toggle(hwnd);
+            Ok(())
+        }
+        workspace_broadcast::EXCLUDE if code == BN_CLICKED as u16 => {
+            workspace_broadcast::checkbox(hwnd, child);
             Ok(())
         }
         CMD_PRESETS => {
@@ -932,49 +1297,22 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
             Some(tab) => crate::reconnect_pane(tab.hwnd, &tab.profile_id),
             None => Ok(()),
         },
-        CMD_SERVICES => {
-            if let Some(tab) = desk(hwnd).and_then(|desk| desk.active().cloned()) {
-                crate::open_pane_services(tab.hwnd);
-            }
-            Ok(())
-        }
         CMD_CLOSE_TAB => {
             if let Some(tab) = desk(hwnd).and_then(|desk| desk.active().cloned()) {
-                edit_desk(hwnd, |desk| desk.remove(tab.id));
-                DestroyWindow(tab.hwnd);
-                render(hwnd, true, true);
+                close_tab(hwnd, tab.id);
             }
             Ok(())
         }
-        CMD_SIDEBAR => {
-            if let Some(true) = edit_desk(hwnd, |desk| {
-                if desk.tabs.is_empty() {
-                    return false;
-                }
-                let open = desk.library_open || !SidebarPrefs::from_panels(&desk.panels).open;
-                desk.panels["sideOpen"] = json!(open);
-                desk.library_open = false;
-                true
-            }) {
-                remember_sidebar(hwnd);
-                refresh_sidebar(hwnd);
-                render(hwnd, true, false);
-            }
+        CMD_TERMINAL_CONTRAST => toggle_terminal_contrast(),
+        CMD_TERMINAL_COLORS => {
+            crate::terminal_color_dialog::show(hwnd);
             Ok(())
         }
-        SIDEBAR if code == LBN_DBLCLK as u16 => {
-            let Some(current) = desk(hwnd) else {
-                return true;
-            };
-            if child != current.sidebar {
-                return false;
+        TOGGLE_SIDE_PANEL => {
+            if let Some(current) = desk(hwnd) {
+                switch_side_page(hwnd, SidePage::get(&current.panels), true);
             }
-            let index = SendMessageW(child, LB_GETCURSEL, 0, 0);
-            if let Some((id, name)) = current.sidebar_profiles.get(index as usize) {
-                attach(hwnd, id, name, None, false).map(|_| ())
-            } else {
-                Ok(())
-            }
+            Ok(())
         }
         _ => return false,
     };
@@ -1016,6 +1354,7 @@ unsafe extern "system" fn wndproc(
         WM_COMMAND if command(hwnd, wparam as u16, (wparam >> 16) as u16, lparam as HWND) => {
             return 0
         }
+        WM_CONTEXTMENU if tab_context(hwnd, wparam as HWND, lparam) => return 0,
         WM_NOTIFY if lparam != 0 => {
             let notification = &*(lparam as *const NMHDR);
             if notification.code == TCN_SELCHANGE {
@@ -1040,7 +1379,7 @@ unsafe extern "system" fn wndproc(
         }
         WM_SETCURSOR if wparam as HWND == hwnd && workspace_drag::cursor(hwnd) => return 1,
         WM_CLOSE => {
-            close_window(hwnd);
+            request_close(hwnd);
             return 0;
         }
         WM_DESTROY => {
@@ -1048,6 +1387,7 @@ unsafe extern "system" fn wndproc(
             workspace_actions::discard(hwnd);
         }
         WM_NCDESTROY => {
+            workspace_broadcast::clear(hwnd);
             let quit = HUB.with(|hub| {
                 let mut hub = hub.borrow_mut();
                 hub.windows.retain(|desk| desk.hwnd != hwnd);
@@ -1088,7 +1428,7 @@ unsafe fn shortcuts(msg: &MSG) -> bool {
         (true, b'M') => TAB_DOCK,
         (true, b'N') => CMD_NEW,
         (true, b'W') => CMD_CLOSE_TAB,
-        (true, b'B') => CMD_SIDEBAR,
+        (true, b'B') => TOGGLE_SIDE_PANEL,
         _ => return false,
     };
     if (msg.lParam >> 30) & 1 == 0 {
@@ -1097,7 +1437,7 @@ unsafe fn shortcuts(msg: &MSG) -> bool {
     true
 }
 
-pub unsafe fn run() -> Result<(), String> {
+pub unsafe fn run(preset: Option<&str>) -> Result<(), String> {
     workspace_chrome::init()?;
     if let Some(prefs) = SidebarPrefs::load() {
         HUB.with(|hub| hub.borrow_mut().sidebar = prefs);
@@ -1119,8 +1459,13 @@ pub unsafe fn run() -> Result<(), String> {
             GetLastError()
         ));
     }
-    open_window(None)?;
+    let main = open_window(None)?;
     HUB.with(|hub| hub.borrow_mut().loop_active = true);
+    if let Some(preset) = preset {
+        if let Err(reason) = workspace_presets::restore(main, preset) {
+            notify(main, &reason);
+        }
+    }
     let mut msg = MSG::default();
     loop {
         let status = GetMessageW(&mut msg, null_mut(), 0, 0);

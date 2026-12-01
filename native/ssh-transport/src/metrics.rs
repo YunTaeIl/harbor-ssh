@@ -1,21 +1,15 @@
 //! CPU, memory, disk and network samples for an authenticated SSH session.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use russh::client::{Handle, Handler};
-use russh::ChannelMsg;
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::sync::{watch, Mutex};
 
-/// Per-probe wall-clock budget, matching the JS `setTimeout(stop, 9000)`.
-const PROBE_BUDGET: Duration = Duration::from_secs(9);
-
-/// Maximum number of UTF-16 code units accepted from stdout, matching the JS
-/// `output.length > 16384` guard.
-const STDOUT_UTF16_CAP: usize = 16_384;
+use crate::ssh_exec::collect;
 
 /// Linux script. This is the exact JS `linux` string joined with `\n`.
 /// Note: no trailing newline.
@@ -165,103 +159,6 @@ impl Metrics {
     }
 }
 
-async fn collect<H: Handler + 'static>(
-    session: &Arc<Handle<H>>,
-    gate: &Arc<Mutex<()>>,
-    command: String,
-    mut cancel: watch::Receiver<bool>,
-) -> Result<String, String> {
-    let deadline = tokio::time::Instant::now() + PROBE_BUDGET;
-    let permit = tokio::select! {
-        biased;
-        _ = crate::wait_cancel(&mut cancel) => return Err("상태 조회가 중단되었습니다.".into()),
-        result = tokio::time::timeout_at(deadline, Arc::clone(gate).lock_owned()) =>
-            result.map_err(|_| "SSH 응답 시간 초과".to_string())?,
-    };
-    let (mut tx, rx) = oneshot::channel::<Result<String, String>>();
-    let session = Arc::clone(session);
-    let mut worker_cancel = cancel.clone();
-    tokio::spawn(async move {
-        // Keep a late confirmation alive so the channel can be closed even
-        // after its requester has timed out. Only one open can be pending.
-        let mut channel = tokio::select! {
-            biased;
-            _ = crate::wait_cancel(&mut worker_cancel) => return,
-            result = session.channel_open_session() => match result {
-                Ok(channel) => channel,
-                Err(_) => {
-                    let _ = tx.send(Err("SSH 채널 열기 실패".into()));
-                    return;
-                }
-            }
-        };
-        drop(permit);
-        if tx.is_closed() || tokio::time::Instant::now() >= deadline {
-            let _ = tokio::time::timeout(Duration::from_millis(250), channel.close()).await;
-            let _ = tx.send(Err("상태 조회가 중단되었습니다.".into()));
-            return;
-        }
-        let result = tokio::select! {
-            biased;
-            _ = tx.closed() => Err("상태 조회가 중단되었습니다.".into()),
-            _ = crate::wait_cancel(&mut worker_cancel) => Err("상태 조회가 중단되었습니다.".into()),
-            r = read_probe(&mut channel, &command) => r,
-        };
-        if result.is_err() {
-            let _ = tokio::time::timeout(Duration::from_millis(250), channel.close()).await;
-        }
-        let _ = tx.send(result);
-    });
-    tokio::select! {
-        biased;
-        _ = crate::wait_cancel(&mut cancel) => Err("상태 조회가 중단되었습니다.".into()),
-        r = tokio::time::timeout_at(deadline, rx) => match r {
-            Ok(Ok(v)) => v,
-            Ok(Err(_)) => Err("지표 채널이 종료되었습니다.".into()),
-            Err(_) => Err("SSH 응답 시간 초과".into()),
-        },
-    }
-}
-
-async fn read_probe(
-    chan: &mut russh::Channel<russh::client::Msg>,
-    command: &str,
-) -> Result<String, String> {
-    let mut stdout = String::new();
-    let mut units: usize = 0;
-    let mut success = false;
-
-    chan.exec(true, command.as_bytes())
-        .await
-        .map_err(|_| "SSH 명령 실행 실패".to_string())?;
-    loop {
-        match chan.wait().await {
-            Some(ChannelMsg::Failure) => return Err("SSH 명령 거부됨".to_string()),
-            Some(ChannelMsg::Success) => {
-                success = true;
-            }
-            Some(ChannelMsg::Data { data }) => {
-                let s = String::from_utf8_lossy(&data);
-                let n = s.encode_utf16().count();
-                if units + n > STDOUT_UTF16_CAP {
-                    return Err("SSH 출력 크기 초과".to_string());
-                }
-                units += n;
-                stdout.push_str(&s);
-            }
-            Some(ChannelMsg::ExtendedData { .. }) | Some(ChannelMsg::Eof) => {}
-            Some(ChannelMsg::Close) | None => {
-                return if success {
-                    Ok(stdout)
-                } else {
-                    Err("SSH 명령 실행 실패".to_string())
-                };
-            }
-            Some(_) => {}
-        }
-    }
-}
-
 /// Parse the probe stdout exactly like the JS `parse` function.
 fn parse(output: &str) -> Raw {
     let mut raw = Raw::default();
@@ -335,6 +232,7 @@ fn parse_number(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn windows_command_is_stable() {

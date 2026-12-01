@@ -367,12 +367,7 @@ impl Import<'_> {
     }
     unsafe fn draw(&self, draw: &DRAWITEMSTRUCT) {
         let selected = draw.itemState & ODS_SELECTED != 0;
-        let (bg, fg) = if selected {
-            (COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT)
-        } else {
-            (COLOR_WINDOW, COLOR_WINDOWTEXT)
-        };
-        FillRect(draw.hDC, &draw.rcItem, GetSysColorBrush(bg));
+        let fg = crate::theme::row_background(draw.hDC, &draw.rcItem, selected);
         let text = {
             let preview = self.preview.borrow();
             let Some(row) = preview
@@ -405,7 +400,7 @@ impl Import<'_> {
             label
         };
         let mode = SetBkMode(draw.hDC, TRANSPARENT as i32);
-        let prev = SetTextColor(draw.hDC, GetSysColor(fg));
+        let prev = SetTextColor(draw.hDC, fg);
         let mut rect = draw.rcItem;
         rect.left += 5;
         rect.right -= 3;
@@ -419,7 +414,7 @@ impl Import<'_> {
         SetTextColor(draw.hDC, prev);
         SetBkMode(draw.hDC, mode);
         if draw.itemState & ODS_FOCUS != 0 {
-            DrawFocusRect(draw.hDC, &draw.rcItem);
+            crate::theme::row_focus(draw.hDC, &draw.rcItem);
         }
     }
 }
@@ -434,6 +429,7 @@ unsafe extern "system" fn procedure(dlg: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     };
     match msg {
         WM_INITDIALOG => {
+            crate::theme::window(dlg);
             state.controls(dlg);
             1
         }

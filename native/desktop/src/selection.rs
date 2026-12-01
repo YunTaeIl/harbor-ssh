@@ -44,6 +44,21 @@ impl Selection {
         (start..=end).contains(&(row, col))
     }
 
+    pub fn row_bounds(&self, row: u16, columns: u16) -> Option<(u16, u16)> {
+        let ((top, left), (bottom, right)) = self.normalized()?;
+        if row < top || row > bottom {
+            return None;
+        }
+        Some((
+            if row == top { left } else { 0 },
+            if row == bottom {
+                right
+            } else {
+                columns.saturating_sub(1)
+            },
+        ))
+    }
+
     /// Render the selected region.
     ///
     /// * Soft-wrapped rows are joined into one logical line, no newline.

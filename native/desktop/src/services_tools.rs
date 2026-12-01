@@ -4,8 +4,9 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
-use harbor_profile_store::HarborStore;
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use windows_sys::w;
 use windows_sys::Win32::{
     Foundation::{FILETIME, HWND, SYSTEMTIME},
@@ -227,13 +228,8 @@ fn local_time(seconds: u32) -> String {
     }
 }
 
-pub fn entry_text(e: &harbor_ssh_transport::RemoteEntry) -> String {
-    let display: String = e
-        .name
-        .chars()
-        .map(|c| if c.is_control() { '�' } else { c })
-        .collect();
-    let kind = if e.dir {
+pub(super) fn entry_kind(e: &harbor_ssh_transport::RemoteEntry) -> &'static str {
+    if e.dir {
         "폴더"
     } else if e.link {
         "링크"
@@ -241,7 +237,15 @@ pub fn entry_text(e: &harbor_ssh_transport::RemoteEntry) -> String {
         "파일"
     } else {
         "특수"
-    };
+    }
+}
+
+pub(super) fn entry_cells(e: &harbor_ssh_transport::RemoteEntry) -> [String; 5] {
+    let display: String = e
+        .name
+        .chars()
+        .map(|c| if c.is_control() { '�' } else { c })
+        .collect();
     let perm = e.mode.map(permissions).unwrap_or_else(|| "—".into());
     let time = e.mtime.map(local_time).unwrap_or_else(|| "—".into());
     let bytes = e
@@ -249,7 +253,7 @@ pub fn entry_text(e: &harbor_ssh_transport::RemoteEntry) -> String {
         .filter(|_| e.file)
         .map(|s| size(s as f64))
         .unwrap_or_else(|| "—".into());
-    format!("{display}    {kind}    {perm}    {time}    {bytes}")
+    [display, bytes, time, perm, entry_kind(e).into()]
 }
 
 fn pair(value: &Value) -> Option<(f64, f64)> {
@@ -272,51 +276,10 @@ pub fn metrics_text(v: &Value) -> String {
         .map(|(rx, tx)| format!("↓ {}/s  ↑ {}/s", size(rx), size(tx)))
         .unwrap_or_else(|| "측정 중".into());
     format!(
-        "{}    CPU {cpu}    메모리 {}\r\n디스크 {}    네트워크 {net}",
-        v["platform"].as_str().unwrap_or("서버"),
+        "CPU {cpu}\r\n메모리 {}\r\n디스크 {}\r\n네트워크 {net}",
         capacity("memory"),
         capacity("disk")
     )
-}
-
-fn favorite_data(
-    store: &HarborStore,
-    id: &str,
-) -> Result<(String, u16, String, Vec<String>), String> {
-    let lib = store.library().map_err(|e| e.to_string())?;
-    let p = lib["sessions"]
-        .as_array()
-        .and_then(|a| a.iter().find(|p| p["id"] == id))
-        .ok_or("세션을 찾을 수 없습니다.")?;
-    let host = p["host"].as_str().ok_or("호스트가 없습니다.")?.to_owned();
-    let user = p["user"].as_str().ok_or("사용자가 없습니다.")?.to_owned();
-    let port = p["port"]
-        .as_u64()
-        .and_then(|p| u16::try_from(p).ok())
-        .ok_or("잘못된 포트입니다.")?;
-    let key = json!([host.to_lowercase(), port, user]).to_string();
-    let dirs = lib["favorites"][&key]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
-    Ok((host, port, user, dirs))
-}
-pub fn favorites(store: &HarborStore, profile_id: &str) -> Result<Vec<String>, String> {
-    Ok(favorite_data(store, profile_id)?.3)
-}
-pub fn toggle_favorite(store: &HarborStore, profile_id: &str, path: &str) -> Result<(), String> {
-    let (host, port, user, dirs) = favorite_data(store, profile_id)?;
-    store
-        .set_favorite(&host, port, &user, path, !dirs.iter().any(|d| d == path))
-        .map_err(|e| e.to_string())
-}
-pub fn remove_favorite(store: &HarborStore, profile_id: &str, path: &str) -> Result<(), String> {
-    let (host, port, user, _) = favorite_data(store, profile_id)?;
-    store
-        .set_favorite(&host, port, &user, path, false)
-        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -342,12 +305,15 @@ mod tests {
             mtime: None,
             size: None,
         };
-        let row = entry_text(&e);
+        let row = entry_cells(&e).join("    ");
         assert!(row.starts_with("문서�x") && row.contains("폴더") && row.matches('—').count() == 3);
         e.dir = false;
         e.link = true;
         e.size = Some(2048);
-        assert_eq!(entry_text(&e).matches('—').count(), 3);
+        assert_eq!(
+            entry_cells(&e).iter().filter(|cell| *cell == "—").count(),
+            3
+        );
     }
     #[test]
     fn korean_number_sort_and_special_permissions() {

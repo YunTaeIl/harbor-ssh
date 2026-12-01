@@ -17,6 +17,7 @@ pub(super) fn parser(rows: u16, cols: u16, history: usize) -> Parser {
 #[derive(Default)]
 pub(super) struct Responses {
     pending: Vec<u8>,
+    directory: Option<String>,
 }
 
 impl Responses {
@@ -31,9 +32,47 @@ impl Responses {
     pub(super) fn take(&mut self) -> Vec<u8> {
         mem::take(&mut self.pending)
     }
+
+    pub(super) fn take_directory(&mut self) -> Option<String> {
+        self.directory.take()
+    }
 }
 
 impl Callbacks for Responses {
+    fn unhandled_osc(&mut self, _: &mut Screen, params: &[&[u8]]) {
+        let [kind, rest @ ..] = params else { return };
+        let Some(value) = rest.first() else { return };
+        let path = match *kind {
+            b"7" if rest.len() == 1 => std::str::from_utf8(value)
+                .ok()
+                .and_then(|uri| uri.strip_prefix("file://"))
+                .and_then(|uri| uri.find('/').map(|at| &uri[at..]))
+                .and_then(decode_path),
+            b"1337" => value.strip_prefix(b"CurrentDir=").and_then(|first| {
+                let mut path = first.to_vec();
+                for part in &rest[1..] {
+                    path.push(b';');
+                    path.extend_from_slice(part);
+                }
+                String::from_utf8(path).ok()
+            }),
+            _ => None,
+        };
+        if let Some(mut path) = path.filter(|p| p.len() <= 4096 && !p.chars().any(char::is_control))
+        {
+            if path
+                .as_bytes()
+                .get(1..3)
+                .is_some_and(|mark| matches!(mark, b":/" | b":\\"))
+            {
+                path = format!("/{}", path.replace('\\', "/"));
+            }
+            if path.starts_with('/') {
+                self.directory = Some(path);
+            }
+        }
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut Screen,
@@ -72,6 +111,22 @@ impl Callbacks for Responses {
     }
 }
 
+fn decode_path(path: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut bytes = path.bytes();
+    while let Some(byte) = bytes.next() {
+        let next = if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            ((high << 4) | low) as u8
+        } else {
+            byte
+        };
+        decoded.push(next);
+    }
+    String::from_utf8(decoded).ok()
+}
+
 impl Responses {
     fn report_cursor(&mut self, screen: &Screen, private: bool) {
         // vt100 reports zero-based positions and preserves the pending-wrap
@@ -89,6 +144,25 @@ impl Responses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_reports_support_chunking_and_reject_control_bytes() {
+        let mut p = parser(4, 20, 0);
+        p.process(b"\x1b]7;file://host/home/fi");
+        assert!(p.callbacks_mut().take_directory().is_none());
+        p.process(b"rst%20folder/%ED%95%9C\x1b\\");
+        assert_eq!(
+            p.callbacks_mut().take_directory().as_deref(),
+            Some("/home/first folder/한")
+        );
+        p.process(b"\x1b]7;file:///bad%00name\x07");
+        assert!(p.callbacks_mut().take_directory().is_none());
+        p.process(b"\x1b]1337;CurrentDir=/remote/a;b\x07");
+        assert_eq!(
+            p.callbacks_mut().take_directory().as_deref(),
+            Some("/remote/a;b")
+        );
+    }
 
     fn feed(p: &mut Parser, bytes: &[u8]) -> Vec<u8> {
         p.process(bytes);
