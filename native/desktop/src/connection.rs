@@ -1,91 +1,181 @@
+use std::cell::RefCell;
 use std::sync::Arc;
-use tokio::runtime::Runtime;
+use std::time::Duration;
 
 use harbor_profile_store::HarborStore;
-use harbor_ssh_transport::{connect, Event, Input, Terminal};
+use harbor_ssh_transport::{connect, Event, Input, SessionServices, Terminal};
+use tokio::runtime::{Builder, Handle, Runtime};
 
-/// UI-thread adapter around an interactive SSH `Terminal`.
-///
-/// This module performs no UI calls; it only owns the async runtime and the
-/// terminal handle, and exposes non-blocking enqueue/recv operations for the
-/// Win32 UI thread to drive.
-pub struct Connection {
-    runtime: Option<Runtime>,
-    terminal: Option<Terminal>,
+/// Shared runtime + store for one desktop UI thread.
+struct DesktopContext {
+    runtime: Runtime,
+    handle: Handle,
+    store: Arc<HarborStore>,
+    drains: Vec<tokio::task::JoinHandle<()>>,
 }
 
-impl Connection {
-    /// Open the fixed Harbor profile store and connect an interactive session.
-    pub fn start(profile_id: String, cols: u16, rows: u16) -> Result<Self, String> {
-        let store =
-            HarborStore::open().map_err(|e| format!("프로필 저장소를 열 수 없습니다: {e}"))?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+impl DesktopContext {
+    fn try_new() -> Result<Self, String> {
+        let runtime = Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
-            .map_err(|e| format!("런타임 생성에 실패했습니다: {e}"))?;
-        let terminal = {
-            let _entered = runtime.enter();
-            connect(Arc::new(store), profile_id, None, cols.into(), rows.into())
-        };
+            .map_err(|e| format!("런타임 생성 실패: {e}"))?;
+        let handle = runtime.handle().clone();
+        let store = Arc::new(HarborStore::open().map_err(|e| format!("저장소 열기 실패: {e}"))?);
         Ok(Self {
-            runtime: Some(runtime),
-            terminal: Some(terminal),
+            runtime,
+            handle,
+            store,
+            drains: Vec::new(),
         })
     }
 
-    /// Non-blocking receive of the next terminal event.
-    pub fn recv(&mut self) -> Option<Event> {
-        self.terminal
-            .as_mut()
-            .and_then(|t| t.events.try_recv().ok())
+    fn reap(&mut self) {
+        self.drains.retain(|h| !h.is_finished());
+    }
+}
+
+thread_local! {
+    static CONTEXT: RefCell<Option<DesktopContext>> = const { RefCell::new(None) };
+}
+
+fn with_context<R>(f: impl FnOnce(&mut DesktopContext) -> R) -> Result<R, String> {
+    CONTEXT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            // Lazy retry: only initialise on demand, propagate failure.
+            *slot = Some(DesktopContext::try_new()?);
+        }
+        Ok(f(slot.as_mut().expect("context initialised")))
+    })
+}
+
+/// Shared store for this UI thread (library + sessions share the file lock).
+pub fn store() -> Result<Arc<HarborStore>, String> {
+    with_context(|ctx| ctx.store.clone())
+}
+
+/// Called once after the last native window message loop exits.
+pub fn shutdown() {
+    let ctx = CONTEXT.with(|cell| cell.borrow_mut().take());
+    if let Some(mut ctx) = ctx {
+        let drains = std::mem::take(&mut ctx.drains);
+        if !drains.is_empty() {
+            let joined = async move {
+                for h in drains {
+                    let _ = h.await;
+                }
+            };
+            let _ = ctx
+                .runtime
+                .block_on(async { tokio::time::timeout(Duration::from_secs(8), joined).await });
+        }
+        ctx.runtime.shutdown_timeout(Duration::from_secs(1));
+    }
+}
+
+pub struct Connection {
+    profile_id: String,
+    terminal: Option<Terminal>,
+    handle: Handle,
+}
+
+impl Connection {
+    pub fn start(profile_id: String, cols: u16, rows: u16) -> Result<Self, String> {
+        Self::with_credential(profile_id, None, cols, rows)
     }
 
-    /// Enqueue raw input bytes without blocking the UI thread.
+    pub fn with_credential(
+        profile_id: String,
+        supplied: Option<String>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self, String> {
+        let (store, handle) = with_context(|ctx| {
+            ctx.reap();
+            (ctx.store.clone(), ctx.handle.clone())
+        })?;
+        let terminal = {
+            let _guard = handle.enter();
+            connect(
+                store,
+                profile_id.clone(),
+                supplied,
+                u32::from(cols),
+                u32::from(rows),
+            )
+        };
+        Ok(Self {
+            profile_id,
+            terminal: Some(terminal),
+            handle,
+        })
+    }
+
+    pub fn recv(&mut self) -> Option<Event> {
+        self.terminal.as_mut()?.events.try_recv().ok()
+    }
+
     pub fn send(&self, bytes: &[u8]) -> Result<(), String> {
-        let terminal = self
-            .terminal
+        self.terminal
             .as_ref()
-            .ok_or_else(|| "세션이 종료되었습니다.".to_string())?;
-        terminal
+            .ok_or_else(|| "터미널이 종료되었습니다".to_string())?
             .input
             .try_send(Input::Data(bytes.to_vec()))
-            .map_err(|_| "입력 대기열이 가득 찼습니다. 잠시 후 다시 시도하세요.".to_string())
+            .map_err(|_| "전송 큐가 가득 찼습니다".to_string())
     }
 
-    /// Request a terminal resize without blocking the UI thread.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
-        let terminal = self
-            .terminal
+        self.terminal
             .as_ref()
-            .ok_or_else(|| "세션이 종료되었습니다.".to_string())?;
-        terminal
+            .ok_or_else(|| "터미널이 종료되었습니다".to_string())?
             .input
             .try_send(Input::Resize {
-                cols: cols.into(),
-                rows: rows.into(),
+                cols: u32::from(cols),
+                rows: u32::from(rows),
             })
-            .map_err(|_| "크기 변경 대기열이 가득 찼습니다. 잠시 후 다시 시도하세요.".to_string())
+            .map_err(|_| "크기 변경 요청이 거부되었습니다".to_string())
     }
 
-    /// Cancel the session and drop the terminal handle.
     pub fn cancel(&self) {
-        if let Some(terminal) = self.terminal.as_ref() {
-            terminal.cancel();
+        if let Some(term) = self.terminal.as_ref() {
+            term.cancel();
         }
+    }
+
+    pub fn services(&self) -> Option<(SessionServices, Handle, String)> {
+        Some((
+            self.terminal.as_ref()?.services.clone(),
+            self.handle.clone(),
+            self.profile_id.clone(),
+        ))
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        if let Some(terminal) = self.terminal.as_ref() {
-            terminal.cancel();
-        }
-        // Drop the terminal first so pending handles are released before the
-        // runtime is torn down; avoids blocking shutdown on live tasks.
-        drop(self.terminal.take());
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
+        let Some(mut term) = self.terminal.take() else {
+            return;
+        };
+        term.cancel();
+        let handle = self.handle.clone();
+        let drain = handle.spawn(async move {
+            // Drain until Closed or channel end, allowing SFTP cleanup.
+            while let Some(ev) = term.events.recv().await {
+                if matches!(ev, Event::Closed(_)) {
+                    break;
+                }
+            }
+        });
+        // Register drain for shutdown(); ignore if context already gone.
+        let _ = CONTEXT.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if let Some(ctx) = slot.as_mut() {
+                    ctx.reap();
+                    ctx.drains.push(drain);
+                }
+            }
+        });
     }
 }

@@ -9,8 +9,14 @@ harbor-profile-store = { path = "../profile-store" }
 harbor-ssh-transport = { path = "../ssh-transport" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 vt100 = "0.16"
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Ime", "Win32_System_DataExchange", "Win32_System_Memory"] }
+serde_json = "=1.0.149"
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem",
+    "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader",
+    "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Time",
+    "Win32_UI_Controls_Dialogs", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
-serde_json = "=1.0.149"
 windows-sys = { version = "=0.61.2", features = ["Win32_System_StationsAndDesktops", "Win32_Security"] }

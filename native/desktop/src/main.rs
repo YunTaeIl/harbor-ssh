@@ -28,6 +28,10 @@ mod fonts;
 mod ime_probe;
 mod placement;
 mod selection;
+mod services_actions;
+mod services_preferences;
+mod services_tools;
+mod services_ui;
 
 const TITLE: &str = "Harbor SSH — Native Preview";
 const ROWS: u16 = 30;
@@ -36,6 +40,7 @@ const MAX_ROWS: u16 = 200;
 const MAX_COLS: u16 = 400;
 const CF_UNICODETEXT_U32: u32 = 13;
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+const OPEN_SERVICES: usize = 4101;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
@@ -505,6 +510,9 @@ fn main() {
         }
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if services_ui::translate(&msg) {
+                continue;
+            }
             if msg.hwnd == hwnd
                 && msg.message == WM_KEYDOWN
                 && msg.wParam == b'C' as usize
@@ -517,6 +525,7 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        connection::shutdown();
     }
 }
 
@@ -550,6 +559,19 @@ unsafe fn poll_connection(hwnd: HWND) {
                     }
                 });
                 caption(hwnd, "연결됨");
+                if GetMenu(hwnd).is_null() {
+                    let menu = CreateMenu();
+                    if !menu.is_null() {
+                        if AppendMenuW(menu, MF_STRING, OPEN_SERVICES, w!("원격 파일 및 서버 상태"))
+                            != 0
+                            && SetMenu(hwnd, menu) != 0
+                        {
+                            DrawMenuBar(hwnd);
+                        } else {
+                            DestroyMenu(menu);
+                        }
+                    }
+                }
             }
             Some(Event::Verify {
                 endpoint,
@@ -566,6 +588,12 @@ unsafe fn poll_connection(hwnd: HWND) {
                 let _ = reply.send(decision == IDYES);
             }
             Some(Event::Closed(reason)) => {
+                services_ui::close(hwnd);
+                let menu = GetMenu(hwnd);
+                if !menu.is_null() {
+                    EnableMenuItem(menu, OPEN_SERVICES as u32, MF_BYCOMMAND | MF_GRAYED);
+                    DrawMenuBar(hwnd);
+                }
                 STATE.with(|s| {
                     if let Some(st) = s.borrow_mut().as_mut() {
                         st.ready = false;
@@ -586,6 +614,21 @@ unsafe fn poll_connection(hwnd: HWND) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_COMMAND if wparam & 0xffff == OPEN_SERVICES => {
+            let resources = STATE.with(|state| {
+                let borrowed = state.borrow();
+                let terminal = borrowed.as_ref()?;
+                terminal.ready.then_some(())?;
+                terminal.connection.as_ref()?.services()
+            });
+            if let Some((services, runtime, profile_id)) = resources {
+                match connection::store() {
+                    Ok(store) => services_ui::open(hwnd, services, runtime, &profile_id, store),
+                    Err(reason) => caption(hwnd, &reason),
+                }
+            }
+            0
+        }
         WM_PRINTCLIENT | WM_PRINT
             if msg == WM_PRINTCLIENT || (lparam & PRF_CLIENT as isize) != 0 =>
         {
@@ -678,6 +721,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CLOSE => {
+            services_ui::close(hwnd);
             let dir = STATE.with(|s| s.borrow().as_ref().and_then(|st| st.state_dir.clone()));
             if let Some(dir) = dir {
                 placement::save(hwnd, &dir);
