@@ -1,7 +1,7 @@
 {
   "name": "harbor-ssh",
   "productName": "Harbor SSH",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Windows용 SSH 터미널 및 SFTP 파일 전송 도구",
   "author": "Harbor SSH",
   "license": "MIT",
