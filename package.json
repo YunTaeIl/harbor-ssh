@@ -1,7 +1,7 @@
 {
   "name": "harbor-ssh",
   "productName": "Harbor SSH",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Windows용 SSH 터미널 및 SFTP 파일 전송 도구",
   "author": "Harbor SSH",
   "license": "MIT",
@@ -11,7 +11,9 @@
     "start": "electron .",
     "build": "node -e \"require('electron')\" && electron-builder --win portable --x64",
     "build:shell": "scripts\\build-shell.cmd",
-    "prebuild": "npm run build:shell"
+    "build:import": "node scripts/build-import.cjs",
+    "test:import": "node --test tests/session-import.cjs",
+    "prebuild": "npm run build:shell && npm run build:import"
   },
   "dependencies": {
     "@xterm/addon-fit": "0.11.0",
@@ -48,6 +50,10 @@
       {
         "from": "native/bin/HarborDrag.exe",
         "to": "HarborDrag.exe"
+      },
+      {
+        "from": "native/bin/harbor-session-import.exe",
+        "to": "harbor-session-import.exe"
       }
     ]
   }

@@ -4,7 +4,7 @@ Windows x64용 SSH 터미널과 SFTP 파일 전송 프로그램입니다. 저장
 
 ## 실행
 
-1. Windows x64 배포용 ZIP을 풀고 `Harbor-SSH-1.5.0-x64.exe`를 실행합니다. 저장소를 복제한 경우 아래 **소스에서 실행 및 빌드** 절을 따르세요.
+1. Windows x64 배포용 ZIP을 풀고 `Harbor-SSH-1.5.1-x64.exe`를 실행합니다. 저장소를 복제한 경우 아래 **소스에서 실행 및 빌드** 절을 따르세요.
 2. **새 세션**에서 이름, 호스트, 포트, 사용자 이름을 입력합니다. 비밀번호 또는 개인 키 파일을 선택한 다음 **저장 후 연결**을 누릅니다.
 3. 처음 연결할 때 표시되는 SHA-256 서버 키 지문을 서버 관리자에게 받은 값과 비교합니다. 신뢰한 서버의 지문이 바뀌면 앱이 연결을 중단합니다.
 4. 보관함이나 왼쪽 목록에서 저장된 세션을 열 수 있습니다. 연결마다 독립된 터미널과 파일 창이 열립니다.
@@ -50,15 +50,16 @@ Windows x64용 SSH 터미널과 SFTP 파일 전송 프로그램입니다. 저장
 
 ## 소스에서 실행 및 빌드
 
-Windows x64와 Node.js 22.12 이상에서 저장소를 복제한 뒤 프로젝트 폴더에서 다음 명령을 실행합니다. 탐색기로 파일을 끌어 내리는 구성 요소를 컴파일하려면 Visual Studio Build Tools의 **C++를 사용한 데스크톱 개발**과 Windows SDK가 필요합니다.
+Windows x64와 Node.js 22.12 이상에서 저장소를 복제한 뒤 프로젝트 폴더에서 다음 명령을 실행합니다. 탐색기로 파일을 끌어 내리는 구성 요소를 컴파일하려면 Visual Studio Build Tools의 **C++를 사용한 데스크톱 개발**과 Windows SDK가 필요합니다. MobaXterm 가져오기 도우미는 Rust의 x86_64-pc-windows-msvc 도구 체인으로 빌드합니다.
 
 ```powershell
 npm.cmd ci --omit=optional
 npm.cmd run build:shell
+npm.cmd run build:import
 npm.cmd start
 ```
 
-배포용 실행 파일을 다시 만들려면 Visual Studio의 x64 C++ 빌드 도구와 Windows SDK를 설치한 뒤 다음 명령을 사용합니다. 빌드 시 탐색기 드래그 구성 요소도 컴파일합니다.
+배포용 실행 파일을 다시 만들려면 Visual Studio의 x64 C++ 빌드 도구와 Windows SDK를 설치한 뒤 다음 명령을 사용합니다. 빌드 시 탐색기 드래그 구성 요소와 Rust 세션 가져오기 도우미를 함께 컴파일합니다. 합성 세션 파일로 가져오기를 검사하려면 빌드 후 `npm.cmd run test:import`를 실행하세요. `HARBOR_IMPORT_BACKEND=js`로 앱을 실행하면 기존 JavaScript 가져오기를 사용할 수 있습니다.
 
 ```powershell
 npm.cmd run build
