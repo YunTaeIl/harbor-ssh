@@ -1,0 +1,226 @@
+use super::*;
+use serde_json::{json, Value};
+use std::{fs, path::PathBuf};
+
+fn scratch() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("harbor-compat-{}", new_id().unwrap()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("HARBOR-SYNTHETIC-ONLY"), b"").unwrap();
+    dir
+}
+
+#[test]
+fn library_moves_validation_and_unknown_fields() {
+    let dir = scratch();
+    fs::write(dir.join("sessions.json"),serde_json::to_vec(&json!({"sessions":[{"id":"s","name":"fixture","future":17,"secret":"opaque"}],"hosts":{},"siteExtension":{"keep":true}})).unwrap()).unwrap();
+    let store = HarborStore::open_fixture(&dir).unwrap();
+    assert!(HarborStore::open_fixture(&dir).is_err());
+    let root = store.save_folder(None, "Work", "").unwrap();
+    let nested = store.save_folder(None, "Lab", &root).unwrap();
+    assert!(store.save_folder(None, "lab", &root).is_err());
+    assert!(store.save_folder(Some(&root), "Work", &nested).is_err());
+    store.move_profile("s", &root).unwrap();
+    store.trust("fixture", "SHA256:test").unwrap();
+    assert!(store.trust("fixture", "SHA256:changed").is_err());
+    store
+        .set_favorite("TEST.invalid", 22, "u", "/한글", true)
+        .unwrap();
+    store
+        .set_favorite("test.invalid", 22, "u", "/한글", true)
+        .unwrap();
+    store
+        .save_preset("fixture", &json!([{"tabs":[{"profileId":"s"}]}]))
+        .unwrap();
+    assert!(store
+        .save_preset("fixture", &json!([{"tabs":[{"profileId":"s"}]}]))
+        .is_err());
+    store.remove_folder(&root).unwrap();
+    let lib = store.library().unwrap();
+    assert_eq!(lib["folders"][0]["parentId"], "");
+    assert_eq!(lib["sessions"][0]["folderId"], "");
+    assert_eq!(lib["sessions"][0]["remembered"], true);
+    assert!(lib["sessions"][0].get("secret").is_none());
+    assert_eq!(
+        lib["favorites"][r#"["test.invalid",22,"u"]"#],
+        json!(["/한글"])
+    );
+    let raw = store.read().unwrap();
+    assert_eq!(raw["sessions"][0]["secret"], "opaque");
+    assert_eq!(raw["sessions"][0]["future"], 17);
+    assert_eq!(raw["siteExtension"]["keep"], true);
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn malformed_file_is_never_replaced() {
+    let dir = scratch();
+    let path = dir.join("sessions.json");
+    let store = HarborStore::open_fixture(&dir).unwrap();
+    for raw in [
+        b"{broken".as_slice(),
+        b"[]",
+        br#"{"sessions":{},"hosts":[]}"#,
+    ] {
+        fs::write(&path, raw).unwrap();
+        assert!(store.save_folder(None, "safe", "").is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw);
+    }
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn null_legacy_collections_accept_mutations() {
+    let dir = scratch();
+    fs::write(
+        dir.join("sessions.json"),
+        br#"{"sessions":[],"hosts":{},"folders":null,"presets":null,"favorites":null}"#,
+    )
+    .unwrap();
+    let store = HarborStore::open_fixture(&dir).unwrap();
+    assert_eq!(
+        store.library().unwrap(),
+        json!({"sessions":[],"folders":[],"presets":[],"favorites":{}})
+    );
+    store.remove_preset("missing").unwrap();
+    store
+        .set_favorite("fixture.invalid", 22, "user", "/", true)
+        .unwrap();
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn concurrent_writes_and_duplicate_import() {
+    let dir = scratch();
+    let store = HarborStore::open_fixture(&dir).unwrap();
+    std::thread::scope(|scope| {
+        for i in 0..12 {
+            let store = &store;
+            scope.spawn(move || store.trust(&format!("fixture-{i}"), "SHA256:test").unwrap());
+        }
+    });
+    assert_eq!(
+        store.read().unwrap()["hosts"].as_object().unwrap().len(),
+        12
+    );
+    let row = json!({"name":"한국어","host":"fixture.invalid","port":22,"user":"fake","group":["폴더"],"keyFile":"","needsKey":false});
+    let rows = [row.clone(), row];
+    assert_eq!(
+        store.import_profiles(&rows, "").unwrap(),
+        json!({"added":1,"duplicates":1})
+    );
+    assert_eq!(
+        store.import_profiles(&rows, "").unwrap(),
+        json!({"added":0,"duplicates":2})
+    );
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn key_loss_tamper_and_stale_login_preserve_profile() {
+    let dir = scratch();
+    let store = HarborStore::open_fixture(&dir).unwrap();
+    let mut input = json!({"name":"fixture","host":"synthetic.invalid","port":"22","user":"fixture","auth":"password","remember":true,"password":"generated-test-A"});
+    let created = store.save_profile(&input).unwrap();
+    let id = created["id"].as_str().unwrap();
+    input["id"] = created["id"].clone();
+    input["password"] = json!("generated-test-B");
+    let updated = store.save_profile(&input).unwrap();
+    store
+        .remember_login(
+            id,
+            created["credentialVersion"].as_str(),
+            true,
+            "stale-test",
+        )
+        .unwrap();
+    assert!(store
+        .with_login(id, None, |_, p| p == "generated-test-B")
+        .unwrap());
+    assert_ne!(created["credentialVersion"], updated["credentialVersion"]);
+    let raw = fs::read(dir.join("sessions.json")).unwrap();
+    let state = dir.join("Local State");
+    let good = fs::read(&state).unwrap();
+    let mut damaged: Value = serde_json::from_slice(&good).unwrap();
+    damaged["os_crypt"]["encrypted_key"] = json!("not a valid app key");
+    fs::write(&state, serde_json::to_vec(&damaged).unwrap()).unwrap();
+    assert!(store.with_login(id, None, |_, _| ()).is_err());
+    assert!(store.save_profile(&input).is_err());
+    assert_eq!(fs::read(dir.join("sessions.json")).unwrap(), raw);
+    fs::remove_file(&state).unwrap();
+    assert!(store.save_profile(&input).is_err());
+    assert!(!state.exists());
+    fs::write(&state, good).unwrap();
+    assert!(store
+        .with_login(id, None, |_, p| p == "generated-test-B")
+        .unwrap());
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "launched by the released 1.5.1 compatibility harness"]
+fn legacy_roundtrip_fixture() {
+    let dir = PathBuf::from(std::env::var_os("HARBOR_FIXTURE_DIR").unwrap());
+    let store = HarborStore::open_fixture(&dir).unwrap();
+    let id = std::env::var("HARBOR_FIXTURE_ID").unwrap();
+    let before = std::env::var("HARBOR_FIXTURE_BEFORE").unwrap();
+    let after = std::env::var("HARBOR_FIXTURE_AFTER").unwrap();
+    let raw = store.read().unwrap();
+    let prior = raw["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap();
+    assert_eq!(prior["host"], "127.0.0.1");
+    let correct = store
+        .with_login(&id, None, |_, actual| actual == before)
+        .unwrap();
+    assert!(correct, "old portable credential was unreadable");
+    let mut input = prior.clone();
+    input.as_object_mut().unwrap().remove("secret");
+    input["remember"] = Value::Bool(true);
+    input["password"] = Value::String(after.clone());
+    let saved = store.save_profile(&input).unwrap();
+    assert_eq!(saved["remembered"], true);
+    assert!(saved.get("secret").is_none());
+    assert!(store
+        .with_login(&id, None, |_, actual| actual == after)
+        .unwrap());
+    let updated = store.read().unwrap();
+    for key in ["folders", "hosts", "favorites", "presets"] {
+        assert_eq!(raw[key], updated[key]);
+    }
+    assert_eq!(raw["sessions"][0]["id"], updated["sessions"][0]["id"]);
+}
+
+#[test]
+#[ignore = "launched by the fresh-profile compatibility harness"]
+fn fresh_native_fixture() {
+    let dir = PathBuf::from(std::env::var_os("HARBOR_FIXTURE_DIR").unwrap());
+    assert!(!dir.join("Local State").exists());
+    let store = HarborStore::open_fixture(&dir).unwrap();
+    let folder = store.save_folder(None, "합성 폴더", "").unwrap();
+    let port = std::env::var("HARBOR_FIXTURE_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let key = std::env::var("HARBOR_FIXTURE_KEYFILE").unwrap();
+    let password = std::env::var("HARBOR_FIXTURE_AFTER").unwrap();
+    let profile=store.save_profile(&json!({"name":"portable-fixture","host":"127.0.0.1","port":port,"user":"fixture",
+        "auth":if key.is_empty(){"password"}else{"key"},"keyFile":key,"folderId":folder,"password":password,"remember":true})).unwrap();
+    assert!(profile.get("secret").is_none());
+    store
+        .set_favorite("127.0.0.1", port, "fixture", "/fixture", true)
+        .unwrap();
+    store
+        .save_preset(
+            "fixture preset",
+            &json!([{"tabs":[{"profileId":profile["id"]}]}]),
+        )
+        .unwrap();
+}

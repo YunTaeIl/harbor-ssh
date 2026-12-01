@@ -2,6 +2,7 @@ node_modules/
 dist/
 native/bin/
 native/session-import/target/
+native/profile-store/target/
 .env
 .env.*
 sessions.json
