@@ -13,6 +13,7 @@ async function describeTree(sftp, src, signal) {
     const folded = relative.toUpperCase()
     if (names.has(folded)) throw Error('Windows에서 구분할 수 없는 이름이 폴더에 함께 있습니다.')
     names.add(folded)
+    if (entries.length >= 100000) throw Error('항목이 100,000개를 넘어 드래그로 내려받을 수 없습니다. 다운로드 버튼을 사용하세요.')
     const dir = attrs.isDirectory(), size = dir ? 0 : attrs.size
     entries.push({ file, relative, dir, size, mtime:attrs.mtime, sent:0 })
     total += size

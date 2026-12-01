@@ -5,6 +5,9 @@ const { randomUUID } = require('node:crypto')
 const { Transform } = require('node:stream')
 const { pipeline } = require('node:stream/promises')
 
+// Bounds for one folder transfer, so a hostile listing cannot grow without end.
+const maxDepth = 64, maxEntries = 1000000
+
 function call(sftp, method, ...args) {
   return new Promise((resolve, reject) =>
     sftp[method](...args, (err, result) => err ? reject(err) : resolve(result)))
@@ -51,6 +54,8 @@ async function copyFile(sftp, direction, src, destDir, signal, report) {
   let updated = 0
   const meter = new Transform({ transform(chunk, encoding, next) {
     bytes += chunk.length
+    // Stop as soon as the source outgrows its announced size; a server must not fill the disk.
+    if (bytes > stat.size) return next(Error('전송 중 원본 파일 크기가 변경되었습니다.'))
     if (Date.now() - updated > 120) {
       updated = Date.now()
       report(bytes, stat.size)
@@ -111,8 +116,9 @@ async function transfer(sftp, direction, src, destDir, signal, report) {
   await ensureAbsent()
   const entries = []
   let total = 0, skipped = 0, folders = 1
-  async function scan(dir, relative) {
+  async function scan(dir, relative, depth = 1) {
     signal.throwIfAborted()
+    if (depth > maxDepth) throw Error('폴더가 '+maxDepth+'단계보다 깊어 전송할 수 없습니다.')
     const names = upload ? await fsp.readdir(dir) :
       (await call(sftp, 'readdir', dir)).map(item => item.filename).filter(n => n !== '.' && n !== '..')
     for (const child of names) {
@@ -122,10 +128,11 @@ async function transfer(sftp, direction, src, destDir, signal, report) {
       const file = sourcePath.join(dir, child)
       const info = await stat(file)
       const rel = targetPath.join(relative, child)
+      if (entries.length >= maxEntries) throw Error('항목이 '+maxEntries.toLocaleString('ko-KR')+'개를 넘어 한 번에 전송할 수 없습니다.')
       if (info.isDirectory()) {
         folders++
         entries.push({ dir:true, rel })
-        await scan(file, rel)
+        await scan(file, rel, depth + 1)
       } else if (info.isFile()) {
         total += info.size
         entries.push({ file, rel, size:info.size })

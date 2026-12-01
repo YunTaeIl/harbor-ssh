@@ -88,6 +88,8 @@ function createWorkspace(window,key,hub) {
     libraryView.chooseFolder(fields.folderId,p ? p.folderId : libraryView.currentFolder())
     fields.port.value = p?.port || 22; fields.auth.value = p?.auth || 'password'
     fields.remember.checked = p?.autoRemember!==false
+    fields.monitor.checked = p?.monitor!==false
+    $('hostKeyRow').hidden = !p?.hostKey; $('hostKeyText').textContent = p?.hostKey || ''
     fields.password.placeholder = p?.remembered ? '저장된 암호 사용' : '접속할 때 입력 가능'
     $('editTitle').textContent = p ? '세션 편집' : '새 세션'
     $('formError').hidden = true; authFields(); $('editor').showModal(); fields.name.focus()
@@ -95,6 +97,14 @@ function createWorkspace(window,key,hub) {
   $('new').onclick = $('sideAdd').onclick = () => editor()
   fields.auth.onchange = authFields
   $('pickKey').onclick = async () => { const [file] = await api.pick('key'); if (file) fields.keyFile.value = file }
+  $('forgetHostKey').onclick = async () => {
+    const p = profiles.find(p => p.id === editId)
+    if (!p?.hostKey || !await confirmAction('저장된 서버 키 삭제',
+      p.host + ':' + p.port + '의 저장된 지문을 삭제할까요? 다음 연결 때 서버가 보내는 새 지문을 다시 확인해야 합니다. 서버 키를 교체한 사실을 관리자에게 확인한 경우에만 삭제하세요.', '삭제')) return
+    await api.forgetHostKey(p.id); await loadProfiles()
+    $('hostKeyRow').hidden = true
+    toast('저장된 서버 키를 삭제했습니다. 다음 연결 때 새 지문을 확인합니다.')
+  }
   document.querySelectorAll('.dismiss').forEach(b => b.onclick = () => b.closest('dialog').close())
   $('editor').addEventListener('close', () => { fields.password.value = '' })
   $('credential').addEventListener('close', () => { $('loginSecret').value = '' })
@@ -102,7 +112,7 @@ function createWorkspace(window,key,hub) {
     event.preventDefault()
     const connectAfter = event.submitter?.value === 'connect'
     const input = Object.fromEntries(new FormData(form))
-    input.remember = fields.remember.checked; input.id = editId; input.verifyOnConnect=connectAfter
+    input.remember = fields.remember.checked; input.monitor = fields.monitor.checked; input.id = editId; input.verifyOnConnect=connectAfter
     const buttons = [...form.querySelectorAll('button[type=submit]')]
     buttons.forEach(b => b.disabled = true)
     try {

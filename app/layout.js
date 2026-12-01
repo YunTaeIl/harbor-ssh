@@ -163,14 +163,35 @@ function installTerminalClipboard(t,api) {
     view.addEventListener('mouseup',up)
     view.addEventListener('blur',cleanupGesture)
   },true)
+  // Clipboard text is untrusted: a line break runs a command, and an embedded
+  // ESC[201~ would end bracketed paste early. Strip controls, ask before line breaks.
+  async function pasteText(text) {
+    if (!text || t.status!=='ready' || !t.owner) return
+    const clean=text.replace(/\r\n?/g,'\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,'')
+    if (!clean) return
+    if (clean.includes('\n')) {
+      const desk=t.owner
+      if (desk.window.document.querySelector('dialog[open]')) return
+      const lines=clean.replace(/\n+$/,'').split('\n')
+      const first=lines[0].length>80 ? lines[0].slice(0,80)+'…' : lines[0]
+      const ok=await desk.confirmAction('여러 줄 붙여넣기',
+        '줄바꿈이 포함된 '+lines.length+'줄을 붙여넣습니다. 셸이 각 줄을 바로 실행할 수 있습니다. 첫 줄: '+first,'붙여넣기')
+      if (!ok || t.status!=='ready' || !t.owner) { if (t.owner) t.term.focus(); return }
+    }
+    t.term.focus()
+    t.term.paste(clean)
+  }
   t.box.addEventListener('contextmenu',async e=>{
     e.preventDefault(); e.stopPropagation()
     if (t.status!=='ready') return
     t.term.focus()
-    try {
-      const text=await api.clipboardRead()
-      if (text && t.status==='ready' && t.owner) t.term.paste(text)
-    } catch (err) { t.owner?.notify(err) }
+    try { await pasteText(await api.clipboardRead()) }
+    catch (err) { t.owner?.notify(err) }
+  },true)
+  // Keyboard pastes (Ctrl+Shift+V, Shift+Insert) take the same path instead of xterm's own.
+  t.box.addEventListener('paste',e=>{
+    e.preventDefault(); e.stopPropagation()
+    pasteText(e.clipboardData?.getData('text/plain') || '').catch(err=>t.owner?.notify(err))
   },true)
   t.stopClipboard=()=>cleanupGesture()
 }
