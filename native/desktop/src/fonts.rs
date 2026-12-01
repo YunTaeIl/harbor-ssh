@@ -2,9 +2,55 @@
 use std::mem::zeroed;
 use vt100::Cell;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetStockObject, DEFAULT_CHARSET, FW_BOLD, FW_NORMAL, HFONT,
-    LOGFONTW, SYSTEM_FIXED_FONT,
+    CreateFontIndirectW, DeleteObject, GetStockObject, DEFAULT_CHARSET, DEFAULT_GUI_FONT, FW_BOLD,
+    FW_NORMAL, HFONT, LOGFONTW, SYSTEM_FIXED_FONT,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SystemParametersInfoW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
+};
+
+struct MessageFont(HFONT);
+
+impl MessageFont {
+    fn load() -> Self {
+        let mut metrics = NONCLIENTMETRICSW {
+            cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if SystemParametersInfoW(
+                SPI_GETNONCLIENTMETRICS,
+                metrics.cbSize,
+                (&mut metrics as *mut NONCLIENTMETRICSW).cast(),
+                0,
+            ) != 0
+            {
+                return Self(CreateFontIndirectW(&metrics.lfMessageFont));
+            }
+        }
+        Self(std::ptr::null_mut())
+    }
+}
+
+impl Drop for MessageFont {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DeleteObject(self.0) };
+        }
+    }
+}
+
+/// The current Windows user's menu and dialog typeface. Controls borrow the handle.
+pub fn ui_font() -> HFONT {
+    thread_local! { static FONT: MessageFont = MessageFont::load(); }
+    FONT.with(|font| {
+        if font.0.is_null() {
+            unsafe { GetStockObject(DEFAULT_GUI_FONT) }
+        } else {
+            font.0
+        }
+    })
+}
 
 pub struct Fonts {
     // index bit0 = bold, bit1 = italic, bit2 = underline

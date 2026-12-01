@@ -238,15 +238,20 @@ pub fn restore(hwnd: HWND, dir: &Path) {
         return;
     };
 
-    // Stored rect is in screen coordinates.  Find its monitor; if that
-    // monitor is gone, MonitorFromRect(DEFAULTTONEAREST) returns the nearest
-    // existing monitor, so no separate primary fallback is needed.
-    let stored = RECT {
+    restore_screen_bounds(hwnd, screen_rect(&g), g.maximized);
+}
+
+fn screen_rect(g: &Geom) -> RECT {
+    RECT {
         left: g.left,
         top: g.top,
         right: g.right,
         bottom: g.bottom,
-    };
+    }
+}
+
+pub(crate) fn restore_screen_bounds(hwnd: HWND, stored: RECT, maximized: bool) {
+    // A missing monitor is handled by MonitorFromRect's nearest-monitor policy.
     let Some(mi) = monitor_info_for_rect(stored) else {
         return;
     };
@@ -275,7 +280,7 @@ pub fn restore(hwnd: HWND, dir: &Path) {
         }
     }
 
-    if g.maximized {
+    if maximized {
         wp.showCmd = SW_SHOWMAXIMIZED as u32;
         // If the window is currently minimized and we want it maximized,
         // request WPF_RESTORETOMAXIMIZED so restoring from the taskbar
@@ -292,35 +297,43 @@ pub fn restore(hwnd: HWND, dir: &Path) {
     }
 }
 
-pub fn save(hwnd: HWND, dir: &Path) {
+pub(crate) fn capture_screen_bounds(hwnd: HWND) -> Option<(RECT, bool)> {
     if hwnd.is_null() {
-        return;
+        return None;
     }
     let mut wp = zero_wp();
     unsafe {
         if GetWindowPlacement(hwnd, &mut wp) == 0 {
-            return;
+            return None;
         }
     }
     let maximized = wp.showCmd == SW_SHOWMAXIMIZED as u32 || wp.flags & WPF_RESTORETOMAXIMIZED != 0;
+    let mi = monitor_info_for_window(hwnd)?;
 
-    let Some(mi) = monitor_info_for_window(hwnd) else {
-        return;
-    };
-
-    // Workspace -> screen for a normal toplevel:
-    //   screen = workspace + (rcWork.origin - rcMonitor.origin)
+    // Workspace -> screen for a normal top-level window.
     let dx = mi.rcWork.left.saturating_sub(mi.rcMonitor.left);
     let dy = mi.rcWork.top.saturating_sub(mi.rcMonitor.top);
     let ws = wp.rcNormalPosition;
-    let g = Geom {
+    let rect = RECT {
         left: ws.left.saturating_add(dx),
         top: ws.top.saturating_add(dy),
         right: ws.right.saturating_add(dx),
         bottom: ws.bottom.saturating_add(dy),
+    };
+    Some((rect, maximized))
+}
+
+pub fn save(hwnd: HWND, dir: &Path) {
+    let Some((rect, maximized)) = capture_screen_bounds(hwnd) else {
+        return;
+    };
+    let g = Geom {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
         maximized,
     };
-
     let _ = write_geom(dir, &g);
 }
 

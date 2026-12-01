@@ -1,14 +1,16 @@
-//! Harbor SSH — Native Preview: a tiny Win32/GDI terminal preview.
-//! A saved session can be opened with --session <profile ID>.
+//! Harbor SSH for Windows. Running without arguments opens the session workspace.
+//! A saved session can also be opened directly with --session <profile ID>.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::mem::zeroed;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 
-use vt100::Parser;
+use terminal_responses::Parser;
 
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::*;
@@ -26,16 +28,26 @@ mod connection;
 mod fonts;
 #[cfg(test)]
 mod ime_probe;
+mod library_ui;
+mod pane;
 mod placement;
 mod selection;
 mod services_actions;
 mod services_preferences;
 mod services_tools;
 mod services_ui;
+mod shell_drag;
+mod terminal_frame;
+mod terminal_keyboard;
+mod terminal_mouse;
+mod terminal_responses;
+mod terminal_wake;
+mod workspace;
 
 const TITLE: &str = "Harbor SSH — Native Preview";
 const ROWS: u16 = 30;
 const COLS: u16 = 100;
+const SCROLLBACK_ROWS: usize = 6000;
 const MAX_ROWS: u16 = 200;
 const MAX_COLS: u16 = 400;
 const CF_UNICODETEXT_U32: u32 = 13;
@@ -85,44 +97,9 @@ impl SurrogateBuffer {
     }
 }
 
-/// Map special non-character keys (arrows, function keys, etc.) to the VT
-/// escape sequence the terminal should emit. Returns None for keys whose
-/// WM_CHAR is enough (letters, digits, Enter, Tab, Backspace, Escape).
-pub fn special_key_sequence(vk: u16, application_cursor: bool) -> Option<&'static [u8]> {
-    match vk {
-        VK_UP if application_cursor => Some(b"\x1bOA"),
-        VK_DOWN if application_cursor => Some(b"\x1bOB"),
-        VK_RIGHT if application_cursor => Some(b"\x1bOC"),
-        VK_LEFT if application_cursor => Some(b"\x1bOD"),
-        VK_HOME if application_cursor => Some(b"\x1bOH"),
-        VK_END if application_cursor => Some(b"\x1bOF"),
-        VK_UP => Some(b"\x1b[A"),
-        VK_DOWN => Some(b"\x1b[B"),
-        VK_RIGHT => Some(b"\x1b[C"),
-        VK_LEFT => Some(b"\x1b[D"),
-        VK_HOME => Some(b"\x1b[H"),
-        VK_END => Some(b"\x1b[F"),
-        VK_DELETE => Some(b"\x1b[3~"),
-        VK_INSERT => Some(b"\x1b[2~"),
-        VK_PRIOR => Some(b"\x1b[5~"),
-        VK_NEXT => Some(b"\x1b[6~"),
-        VK_F1 => Some(b"\x1bOP"),
-        VK_F2 => Some(b"\x1bOQ"),
-        VK_F3 => Some(b"\x1bOR"),
-        VK_F4 => Some(b"\x1bOS"),
-        VK_F5 => Some(b"\x1b[15~"),
-        VK_F6 => Some(b"\x1b[17~"),
-        VK_F7 => Some(b"\x1b[18~"),
-        VK_F8 => Some(b"\x1b[19~"),
-        VK_F9 => Some(b"\x1b[20~"),
-        VK_F10 => Some(b"\x1b[21~"),
-        VK_F11 => Some(b"\x1b[23~"),
-        VK_F12 => Some(b"\x1b[24~"),
-        _ => None,
-    }
-}
-
 // ---------- Window state ----------
+
+type PendingLogin = (String, Option<String>, zeroize::Zeroizing<String>, bool);
 
 struct WindowState {
     hwnd: HWND,
@@ -135,13 +112,18 @@ struct WindowState {
     selection: selection::Selection,
     drag_start: Option<(i32, i32)>,
     connection: Option<connection::Connection>,
+    pending_login: Option<PendingLogin>,
+    retry_credentials: bool,
+    file_view: (String, bool),
+    wheel_delta: i32,
+    frame: RefCell<Option<terminal_frame::Frame>>,
     online_mode: bool,
     ready: bool,
 }
 
 impl WindowState {
     fn new(hwnd: HWND, state_dir: Option<PathBuf>) -> Self {
-        let mut parser = Parser::new(ROWS, COLS, 0);
+        let mut parser = terminal_responses::parser(ROWS, COLS, 0);
         seed_preview(&mut parser);
         let mut st = WindowState {
             hwnd,
@@ -154,6 +136,11 @@ impl WindowState {
             selection: selection::Selection::default(),
             drag_start: None,
             connection: None,
+            pending_login: None,
+            retry_credentials: false,
+            file_view: (".".to_string(), true),
+            wheel_delta: 0,
+            frame: RefCell::default(),
             online_mode: false,
             ready: false,
         };
@@ -179,8 +166,17 @@ impl WindowState {
     }
 
     fn feed(&mut self, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            self.parser.process(bytes);
+        if bytes.is_empty() {
+            return;
+        }
+        self.parser.process(bytes);
+        let response = self.parser.callbacks_mut().take();
+        if !response.is_empty() {
+            if let Some(link) = self.connection.as_ref() {
+                if let Err(reason) = link.send(&response) {
+                    caption(self.hwnd, &reason);
+                }
+            }
         }
     }
 
@@ -196,13 +192,14 @@ impl WindowState {
     }
 
     fn input(&mut self, bytes: &[u8]) {
+        if self.parser.screen().scrollback() != 0 {
+            self.parser.screen_mut().set_scrollback(0);
+        }
         if !self.online_mode {
             self.feed(bytes);
         } else if self.ready {
             if let Some(link) = self.connection.as_ref() {
                 if let Err(reason) = link.send(bytes) {
-                    self.ready = false;
-                    link.cancel();
                     caption(self.hwnd, &reason);
                 }
             }
@@ -219,7 +216,6 @@ impl WindowState {
             if self.ready {
                 if let Some(link) = self.connection.as_ref() {
                     if let Err(reason) = link.resize(cols, rows) {
-                        link.cancel();
                         caption(self.hwnd, &reason);
                     }
                 }
@@ -242,8 +238,31 @@ impl WindowState {
             if hdc.is_null() {
                 return;
             }
+            // Paint directly into the DWM-provided window surface. A second device bitmap
+            // costs a compositor frame on some drivers. WM_PRINT uses its own cached copy.
             self.draw(hdc);
             EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    unsafe fn present(&self, dc: HDC) {
+        let mut rect: RECT = zeroed();
+        GetClientRect(self.hwnd, &mut rect);
+        let revision = PANES.with(|panes| {
+            panes
+                .borrow()
+                .get(&(self.hwnd as usize))
+                .map_or(0, |p| p.revision.get())
+        });
+        if !terminal_frame::present(
+            &mut self.frame.borrow_mut(),
+            dc,
+            rect.right,
+            rect.bottom,
+            revision,
+            |memory| self.draw(memory),
+        ) {
+            self.draw(dc);
         }
     }
 
@@ -260,9 +279,66 @@ impl WindowState {
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();
         let (cy, cx) = screen.cursor_position();
-        let cursor_visible = !screen.hide_cursor();
+        let cursor_visible = !screen.hide_cursor() && screen.scrollback() == 0;
 
+        let advances = vec![cw; usize::from(cols)];
+        let mut text = Vec::with_capacity(usize::from(cols));
         for row in 0..rows {
+            let y = i32::from(row) * ch;
+            if y >= dirty.bottom || y + ch <= dirty.top {
+                continue;
+            }
+            // Terminal output is usually unstyled ASCII. Fixed advances keep each letter on its
+            // own cell while reducing long plain rows to one GDI call. Shaped cells use the path below.
+            text.clear();
+            let plain = (0..cols).all(|col| {
+                let Some(cell) = screen.cell(row, col) else {
+                    return false;
+                };
+                if cell.is_wide()
+                    || cell.is_wide_continuation()
+                    || cell.bold()
+                    || cell.italic()
+                    || cell.underline()
+                    || cell.inverse()
+                    || cell.fgcolor() != vt100::Color::Default
+                    || cell.bgcolor() != vt100::Color::Default
+                    || self.selection.contains(row, col)
+                {
+                    return false;
+                }
+                let ch = match cell.contents().as_bytes() {
+                    [] => b' ',
+                    [ch] if ch.is_ascii() => *ch,
+                    _ => return false,
+                };
+                text.push(u16::from(ch));
+                true
+            });
+            if plain {
+                while text.last() == Some(&32) {
+                    text.pop();
+                }
+                if !text.is_empty() {
+                    let font = self.fonts.normal();
+                    if current_font != font {
+                        SelectObject(hdc, font);
+                        current_font = font;
+                    }
+                    SetTextColor(hdc, vt_to_gdi(vt100::Color::Default, true));
+                    ExtTextOutW(
+                        hdc,
+                        0,
+                        y,
+                        0,
+                        null(),
+                        text.as_ptr(),
+                        text.len() as u32,
+                        advances.as_ptr(),
+                    );
+                }
+                continue;
+            }
             for col in 0..cols {
                 let cell = match screen.cell(row, col) {
                     Some(c) => c,
@@ -405,8 +481,32 @@ fn seed_preview(parser: &mut Parser) {
 
 // ---------- Thread-local state ----------
 
+type PaneState = RefCell<Option<Box<WindowState>>>;
+#[derive(Default)]
+struct PaneRecord {
+    state: PaneState,
+    revision: Cell<u64>,
+}
 thread_local! {
-    static STATE: RefCell<Option<Box<WindowState>>> = const { RefCell::new(None) };
+    static PANES: RefCell<HashMap<usize, Rc<PaneRecord>>> = RefCell::new(HashMap::new());
+}
+
+fn with_state<R>(hwnd: HWND, visit: impl FnOnce(&PaneState) -> R) -> R {
+    // Clone before dispatch. Modal Win32 calls can synchronously deliver messages for another pane.
+    let pane = PANES.with(|panes| panes.borrow().get(&(hwnd as usize)).cloned());
+    match pane {
+        Some(pane) => visit(&pane.state),
+        None => visit(&RefCell::new(None)),
+    }
+}
+
+unsafe fn redraw(hwnd: HWND) {
+    PANES.with(|p| {
+        if let Some(pane) = p.borrow().get(&(hwnd as usize)) {
+            pane.revision.set(pane.revision.get().wrapping_add(1));
+        }
+    });
+    InvalidateRect(hwnd, null(), 0);
 }
 
 // ---------- Entry ----------
@@ -427,6 +527,10 @@ fn preview_dir() -> Option<PathBuf> {
 }
 
 unsafe fn create_window(state_dir: Option<PathBuf>) -> HWND {
+    create_window_for(null_mut(), state_dir)
+}
+
+unsafe fn create_window_for(parent: HWND, state_dir: Option<PathBuf>) -> HWND {
     let hinst = GetModuleHandleW(null());
     let class_name = w!("HarborNativePreview");
 
@@ -434,6 +538,7 @@ unsafe fn create_window(state_dir: Option<PathBuf>) -> HWND {
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = Some(wndproc);
     wc.hInstance = hinst;
+    wc.hIcon = LoadIconW(hinst, 101usize as _);
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
     wc.hbrBackground = GetStockObject(BLACK_BRUSH) as HBRUSH;
     wc.lpszClassName = class_name;
@@ -444,12 +549,16 @@ unsafe fn create_window(state_dir: Option<PathBuf>) -> HWND {
         0,
         class_name,
         title.as_ptr(),
-        WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
+        if parent.is_null() {
+            WS_OVERLAPPEDWINDOW
+        } else {
+            WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP
+        },
+        if parent.is_null() { CW_USEDEFAULT } else { 0 },
+        if parent.is_null() { CW_USEDEFAULT } else { 0 },
         900,
         600,
-        null_mut(),
+        parent,
         null_mut(),
         hinst,
         null_mut(),
@@ -458,24 +567,41 @@ unsafe fn create_window(state_dir: Option<PathBuf>) -> HWND {
         return hwnd;
     }
 
-    STATE.with(|s| {
+    with_state(hwnd, |s| {
         *s.borrow_mut() = Some(Box::new(WindowState::new(hwnd, state_dir)));
     });
 
     // Initial resize to fit the actual client area.
     let mut rc: RECT = zeroed();
     GetClientRect(hwnd, &mut rc);
-    STATE.with(|s| {
+    with_state(hwnd, |s| {
         if let Some(st) = s.borrow_mut().as_mut() {
             st.resize(rc.right - rc.left, rc.bottom - rc.top);
         }
     });
-    InvalidateRect(hwnd, null(), 0);
+    redraw(hwnd);
     hwnd
 }
 
 fn main() {
     unsafe {
+        let _ole = OleThread::initialize();
+        if !std::env::args_os()
+            .skip(1)
+            .any(|arg| arg == "--session" || arg == "--preview" || arg == "--state-dir")
+        {
+            if let Err(reason) = workspace::run() {
+                let text: Vec<u16> = reason.encode_utf16().chain(Some(0)).collect();
+                MessageBoxW(
+                    null_mut(),
+                    text.as_ptr(),
+                    w!("Harbor SSH"),
+                    MB_ICONERROR | MB_OK,
+                );
+            }
+            connection::shutdown();
+            return;
+        }
         let dir = preview_dir();
         let hwnd = create_window(dir.clone());
         if hwnd.is_null() {
@@ -492,17 +618,17 @@ fn main() {
             .nth(1)
             .and_then(|arg| arg.into_string().ok())
         {
-            STATE.with(|s| {
+            with_state(hwnd, |s| {
                 let mut borrow = s.borrow_mut();
                 let st = borrow.as_mut().unwrap();
                 let (rows, cols) = st.parser.screen().size();
                 st.online_mode = true;
-                st.parser = Parser::new(rows, cols, 4000);
-                match connection::Connection::start(profile_id, cols, rows) {
+                st.parser = terminal_responses::parser(rows, cols, SCROLLBACK_ROWS);
+                match connection::Connection::start(hwnd, profile_id, cols, rows) {
                     Ok(link) => {
                         st.connection = Some(link);
                         caption(hwnd, "연결 중");
-                        SetTimer(hwnd, 1, 16, None);
+                        SetTimer(hwnd, 1, 100, None);
                     }
                     Err(reason) => caption(hwnd, &reason),
                 }
@@ -513,13 +639,7 @@ fn main() {
             if services_ui::translate(&msg) {
                 continue;
             }
-            if msg.hwnd == hwnd
-                && msg.message == WM_KEYDOWN
-                && msg.wParam == b'C' as usize
-                && GetKeyState(VK_CONTROL as i32) < 0
-                && GetKeyState(VK_SHIFT as i32) < 0
-                && copy_selection(hwnd)
-            {
+            if terminal_pretranslate(&msg) {
                 continue;
             }
             TranslateMessage(&msg);
@@ -529,27 +649,250 @@ fn main() {
     }
 }
 
+struct OleThread(bool);
+impl OleThread {
+    unsafe fn initialize() -> Self {
+        Self(windows_sys::Win32::System::Ole::OleInitialize(null()) >= 0)
+    }
+}
+impl Drop for OleThread {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows_sys::Win32::System::Ole::OleUninitialize() }
+        }
+    }
+}
+
+unsafe fn create_terminal_pane(
+    parent: HWND,
+    id: &str,
+    login: Option<(String, bool)>,
+) -> Result<HWND, String> {
+    pane::open(parent, id, login, false)
+}
+
+unsafe fn restore_terminal_pane(parent: HWND, id: &str) -> Result<HWND, String> {
+    pane::open(parent, id, None, true)
+}
+
+unsafe fn reconnect_pane(hwnd: HWND, id: &str) -> Result<(), String> {
+    pane::start_existing(hwnd, id, None, false)
+}
+
+fn send_to_pane(hwnd: HWND, bytes: &[u8]) -> Result<(), String> {
+    pane::send(hwnd, bytes)
+}
+
+fn pane_is_connected(hwnd: HWND) -> bool {
+    with_state(hwnd, |s| {
+        s.borrow().as_ref().is_some_and(|state| state.ready)
+    })
+}
+
+unsafe fn terminal_pretranslate(msg: &MSG) -> bool {
+    if !matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+        || !PANES.with(|p| p.borrow().contains_key(&(msg.hwnd as usize)))
+    {
+        return false;
+    }
+    let vk = msg.wParam as u16;
+    let shift = GetKeyState(VK_SHIFT as i32) < 0;
+    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+    let alt = GetKeyState(VK_MENU as i32) < 0;
+    // Leave Windows window switching and closing shortcuts to DefWindowProc.
+    if alt && matches!(vk, VK_F4 | VK_SPACE | VK_TAB) {
+        return false;
+    }
+    if ctrl && ((shift && vk == u16::from(b'C')) || vk == VK_INSERT) {
+        return copy_selection(msg.hwnd);
+    }
+    if (shift && ctrl && vk == u16::from(b'V')) || (shift && vk == VK_INSERT) {
+        do_paste(msg.hwnd);
+        return true;
+    }
+    if shift && matches!(vk, VK_PRIOR | VK_NEXT) {
+        scroll_pane(msg.hwnd, if vk == VK_PRIOR { 1 } else { -1 }, true);
+        return true;
+    }
+    with_state(msg.hwnd, |cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
+            return false;
+        };
+        let app_cursor = state.parser.screen().application_cursor();
+        if let Some(bytes) = terminal_keyboard::encode(vk, app_cursor, shift, alt, ctrl) {
+            state.input(&bytes);
+            redraw(msg.hwnd);
+            return true;
+        }
+        false
+    })
+}
+
+unsafe fn scroll_pane(hwnd: HWND, amount: i32, page: bool) {
+    with_state(hwnd, |cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            let screen = st.parser.screen_mut();
+            let lines = if page {
+                i32::from(screen.size().0).saturating_sub(1).max(1) * amount
+            } else {
+                amount
+            };
+            screen.set_scrollback(screen.scrollback().saturating_add_signed(lines as isize));
+            st.selection.clear();
+        }
+    });
+    redraw(hwnd);
+}
+
+unsafe fn mouse_report(hwnd: HWND, msg: u32, buttons: WPARAM, pos: LPARAM) -> bool {
+    use terminal_mouse::Action;
+    let mut point = POINT {
+        x: i32::from(pos as i16),
+        y: i32::from((pos >> 16) as i16),
+    };
+    let wheel = msg == WM_MOUSEWHEEL;
+    if wheel {
+        ScreenToClient(hwnd, &mut point);
+    }
+    // Shift preserves local selection in mouse-aware terminal applications.
+    if GetKeyState(VK_SHIFT as i32) < 0 {
+        return false;
+    }
+    let modifiers = u8::from(GetKeyState(VK_MENU as i32) < 0) * 8
+        + u8::from(GetKeyState(VK_CONTROL as i32) < 0) * 16;
+    let action = match msg {
+        WM_LBUTTONDOWN => Action::Press(0),
+        WM_MBUTTONDOWN => Action::Press(1),
+        WM_RBUTTONDOWN => Action::Press(2),
+        WM_LBUTTONUP => Action::Release(0),
+        WM_MBUTTONUP => Action::Release(1),
+        WM_RBUTTONUP => Action::Release(2),
+        WM_MOUSEWHEEL => Action::Wheel((buttons >> 16) as i16 > 0),
+        WM_MOUSEMOVE => Action::Move(if buttons & 1 != 0 {
+            Some(0)
+        } else if buttons & 16 != 0 {
+            Some(1)
+        } else if buttons & 2 != 0 {
+            Some(2)
+        } else {
+            None
+        }),
+        _ => return false,
+    };
+    let handled = with_state(hwnd, |cell| {
+        let mut state = cell.borrow_mut();
+        let Some(st) = state.as_mut() else {
+            return false;
+        };
+        let screen = st.parser.screen();
+        let mode = screen.mouse_protocol_mode();
+        if !st.ready || mode == vt100::MouseProtocolMode::None {
+            return false;
+        }
+        let (row, col) = st.grid_point(point.x, point.y);
+        if let Some(bytes) = terminal_mouse::encode(
+            mode,
+            screen.mouse_protocol_encoding(),
+            action,
+            row,
+            col,
+            modifiers,
+        ) {
+            st.input(&bytes);
+        }
+        true
+    });
+    if handled && matches!(msg, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN) {
+        SetFocus(hwnd);
+    }
+    handled
+}
+
+unsafe fn pane_files(hwnd: HWND) -> (String, bool) {
+    services_ui::snapshot(hwnd)
+        .or_else(|| {
+            with_state(hwnd, |s| {
+                s.borrow().as_ref().map(|state| state.file_view.clone())
+            })
+        })
+        .unwrap_or_else(|| (".".to_string(), true))
+}
+
+unsafe fn restore_pane_files(hwnd: HWND, dir: &str, folded: bool) {
+    with_state(hwnd, |s| {
+        if let Some(state) = s.borrow_mut().as_mut() {
+            state.file_view = (dir.to_string(), folded);
+        }
+    });
+    if services_ui::snapshot(hwnd).is_some() {
+        services_ui::restore(hwnd, dir, folded);
+    } else if !folded && pane_is_connected(hwnd) {
+        show_services(hwnd, Some(dir));
+    }
+}
+
+unsafe fn open_pane_services(hwnd: HWND) {
+    show_services(hwnd, None);
+}
+
+unsafe fn show_services(hwnd: HWND, restore_dir: Option<&str>) {
+    let resources = with_state(hwnd, |s| {
+        let borrow = s.borrow();
+        let state = borrow.as_ref()?;
+        state.ready.then_some(())?;
+        state.connection.as_ref()?.services()
+    });
+    if let Some((services, runtime, profile)) = resources {
+        match connection::store() {
+            Ok(store) => match restore_dir {
+                Some(dir) => {
+                    services_ui::open_restored(hwnd, services, runtime, &profile, store, dir)
+                }
+                None => {
+                    let restore = services_ui::snapshot(hwnd).is_none();
+                    let (dir, _) = pane_files(hwnd);
+                    services_ui::open(hwnd, services, runtime, &profile, store);
+                    if restore && dir != "." {
+                        services_ui::restore(hwnd, &dir, false);
+                    }
+                }
+            },
+            Err(reason) => caption(hwnd, &reason),
+        }
+    }
+}
+
 fn caption(hwnd: HWND, status: &str) {
     let title: Vec<u16> = format!("Harbor SSH — {status}\0").encode_utf16().collect();
     unsafe {
         SetWindowTextW(hwnd, title.as_ptr());
+        if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CHILD != 0 {
+            PostMessageW(GetParent(hwnd), WM_COMMAND, 4304, hwnd as isize);
+        }
     }
 }
 
 unsafe fn poll_connection(hwnd: HWND) {
     use harbor_ssh_transport::Event;
     let mut repaint = false;
+    let mut drained = 0;
     for _ in 0..64 {
-        let event = STATE.with(|s| s.borrow_mut().as_mut()?.connection.as_mut()?.recv());
+        let event = with_state(hwnd, |s| {
+            s.borrow_mut().as_mut()?.connection.as_mut()?.recv()
+        });
+        if event.is_some() {
+            drained += 1;
+        }
         match event {
-            Some(Event::Output(bytes)) => STATE.with(|s| {
+            Some(Event::Output(bytes)) => with_state(hwnd, |s| {
                 repaint = true;
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.feed(&bytes);
                 }
             }),
             Some(Event::Ready) => {
-                STATE.with(|s| {
+                with_state(hwnd, |s| {
                     if let Some(st) = s.borrow_mut().as_mut() {
                         st.ready = true;
                         let (rows, cols) = st.parser.screen().size();
@@ -558,8 +901,18 @@ unsafe fn poll_connection(hwnd: HWND) {
                         }
                     }
                 });
-                caption(hwnd, "연결됨");
-                if GetMenu(hwnd).is_null() {
+                match pane::persist_login(hwnd) {
+                    Ok(()) => caption(hwnd, "연결됨"),
+                    Err(reason) => {
+                        caption(hwnd, &format!("연결됨 · 인증 정보 저장 실패 ({reason})"))
+                    }
+                }
+                let (dir, folded) = pane_files(hwnd);
+                if !folded {
+                    restore_pane_files(hwnd, &dir, false);
+                }
+                if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CHILD == 0 && GetMenu(hwnd).is_null()
+                {
                     let menu = CreateMenu();
                     if !menu.is_null() {
                         if AppendMenuW(menu, MF_STRING, OPEN_SERVICES, w!("원격 파일 및 서버 상태"))
@@ -588,15 +941,27 @@ unsafe fn poll_connection(hwnd: HWND) {
                 let _ = reply.send(decision == IDYES);
             }
             Some(Event::Closed(reason)) => {
+                let view = pane_files(hwnd);
                 services_ui::close(hwnd);
-                let menu = GetMenu(hwnd);
+                let menu = if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CHILD == 0 {
+                    GetMenu(hwnd)
+                } else {
+                    null_mut()
+                };
                 if !menu.is_null() {
                     EnableMenuItem(menu, OPEN_SERVICES as u32, MF_BYCOMMAND | MF_GRAYED);
                     DrawMenuBar(hwnd);
                 }
-                STATE.with(|s| {
+                with_state(hwnd, |s| {
                     if let Some(st) = s.borrow_mut().as_mut() {
                         st.ready = false;
+                        st.pending_login.take();
+                        let lower = reason.to_lowercase();
+                        st.retry_credentials = lower.contains("auth")
+                            || lower.contains("private key")
+                            || lower.contains("decrypt")
+                            || lower.contains("인증");
+                        st.file_view = view;
                         st.connection.take();
                     }
                 });
@@ -608,25 +973,33 @@ unsafe fn poll_connection(hwnd: HWND) {
         }
     }
     if repaint {
-        InvalidateRect(hwnd, null(), 0);
+        redraw(hwnd);
+    }
+    if drained == 64 {
+        // Let the screen update between full batches, even with continuous PTY output.
+        if repaint {
+            UpdateWindow(hwnd);
+        }
+        PostMessageW(hwnd, terminal_wake::EVENT_READY, 0, 0);
     }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_COMMAND if wparam & 0xffff == OPEN_SERVICES => {
-            let resources = STATE.with(|state| {
-                let borrowed = state.borrow();
-                let terminal = borrowed.as_ref()?;
-                terminal.ready.then_some(())?;
-                terminal.connection.as_ref()?.services()
+        WM_NCCREATE => {
+            PANES.with(|panes| {
+                panes.borrow_mut().insert(hwnd as usize, Rc::default());
             });
-            if let Some((services, runtime, profile_id)) = resources {
-                match connection::store() {
-                    Ok(store) => services_ui::open(hwnd, services, runtime, &profile_id, store),
-                    Err(reason) => caption(hwnd, &reason),
-                }
-            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_NCDESTROY => {
+            PANES.with(|panes| {
+                panes.borrow_mut().remove(&(hwnd as usize));
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND if wparam & 0xffff == OPEN_SERVICES => {
+            open_pane_services(hwnd);
             0
         }
         WM_PRINTCLIENT | WM_PRINT
@@ -634,16 +1007,60 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         {
             let dc = wparam as HDC;
             if !dc.is_null() {
-                STATE.with(|s| {
+                with_state(hwnd, |s| {
                     if let Some(st) = s.borrow().as_ref() {
-                        st.draw(dc);
+                        st.present(dc);
                     }
                 });
             }
             0
         }
+        WM_SHOWWINDOW if wparam == 0 => {
+            with_state(hwnd, |cell| {
+                if let Some(st) = cell.borrow().as_ref() {
+                    st.frame.borrow_mut().take();
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        terminal_wake::EVENT_READY => {
+            poll_connection(hwnd);
+            0
+        }
         WM_TIMER if wparam == 1 => {
             poll_connection(hwnd);
+            0
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_RBUTTONDOWN
+        | WM_RBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL
+            if mouse_report(hwnd, msg, wparam, lparam) =>
+        {
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = (wparam >> 16) as i16;
+            let mut lines = 3u32;
+            SystemParametersInfoW(
+                SPI_GETWHEELSCROLLLINES,
+                0,
+                (&mut lines as *mut u32).cast(),
+                0,
+            );
+            let steps = with_state(hwnd, |cell| {
+                let mut state = cell.borrow_mut();
+                let Some(st) = state.as_mut() else { return 0 };
+                st.wheel_delta += i32::from(delta);
+                let steps = st.wheel_delta / 120;
+                st.wheel_delta %= 120;
+                steps
+            });
+            if steps != 0 {
+                if lines == u32::MAX {
+                    scroll_pane(hwnd, steps, true);
+                } else {
+                    scroll_pane(hwnd, steps * lines.min(u32::from(MAX_ROWS)) as i32, false);
+                }
+            }
             0
         }
         WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP
@@ -655,7 +1072,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 SetFocus(hwnd);
                 SetCapture(hwnd);
             }
-            let completed = STATE.with(|s| {
+            let completed = with_state(hwnd, |s| {
                 let mut state = s.borrow_mut();
                 let Some(st) = state.as_mut() else {
                     return false;
@@ -685,11 +1102,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     copy_selection(hwnd);
                 }
             }
-            InvalidateRect(hwnd, null(), 0);
+            redraw(hwnd);
             0
         }
         WM_CAPTURECHANGED => {
-            STATE.with(|s| {
+            with_state(hwnd, |s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.drag_start = None;
                 }
@@ -697,7 +1114,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_IME_STARTCOMPOSITION => {
-            let point = STATE.with(|s| {
+            let point = with_state(hwnd, |s| {
                 s.borrow().as_ref().map(|st| {
                     let (row, col) = st.parser.screen().cursor_position();
                     POINT {
@@ -722,7 +1139,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_CLOSE => {
             services_ui::close(hwnd);
-            let dir = STATE.with(|s| s.borrow().as_ref().and_then(|st| st.state_dir.clone()));
+            let dir = with_state(hwnd, |s| {
+                s.borrow().as_ref().and_then(|st| st.state_dir.clone())
+            });
             if let Some(dir) = dir {
                 placement::save(hwnd, &dir);
             }
@@ -732,16 +1151,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SIZE => {
             let w = (lparam & 0xFFFF) as i32;
             let h = ((lparam >> 16) & 0xFFFF) as i32;
-            STATE.with(|s| {
+            with_state(hwnd, |s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.resize(w, h);
                 }
             });
-            InvalidateRect(hwnd, null(), 0);
+            redraw(hwnd);
             0
         }
         WM_PAINT => {
-            STATE.with(|s| {
+            with_state(hwnd, |s| {
                 if let Some(st) = s.borrow().as_ref() {
                     st.paint();
                 } else {
@@ -757,58 +1176,61 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CHAR => {
             // Default IME handling delivers committed UTF-16 units via WM_CHAR.
             let unit = (wparam as u32) as u16;
-            STATE.with(|s| {
+            with_state(hwnd, |s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     if let Some(text) = st.surrogates.push(unit) {
                         st.echo_text(&text);
                     }
-                    InvalidateRect(hwnd, null(), 0);
+                    redraw(hwnd);
                 }
             });
             0
         }
-        WM_KEYDOWN => {
-            let vk = wparam as u16;
-            let application_cursor = STATE.with(|s| {
-                s.borrow()
-                    .as_ref()
-                    .is_some_and(|st| st.parser.screen().application_cursor())
+        WM_SYSCHAR if (32..=126).contains(&wparam) => {
+            // Printable Alt combinations (e.g. Alt+B in a shell) use the user's keyboard layout.
+            with_state(hwnd, |cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.input(&[0x1b, wparam as u8]);
+                    redraw(hwnd);
+                }
             });
-            if let Some(seq) = special_key_sequence(vk, application_cursor) {
-                STATE.with(|s| {
-                    if let Some(st) = s.borrow_mut().as_mut() {
-                        st.input(seq);
-                        InvalidateRect(hwnd, null(), 0);
-                    }
-                });
-                return 0;
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            0
         }
         WM_PASTE => {
             do_paste(hwnd);
             0
         }
+        WM_RBUTTONDOWN => {
+            SetFocus(hwnd);
+            0
+        }
         WM_RBUTTONUP => {
+            SetFocus(hwnd);
             do_paste(hwnd);
             0
         }
         WM_SETFOCUS | WM_KILLFOCUS | WM_ACTIVATE => {
+            if msg == WM_SETFOCUS && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CHILD != 0 {
+                PostMessageW(GetParent(hwnd), WM_COMMAND, 4302, hwnd as isize);
+            }
             if msg == WM_KILLFOCUS {
-                STATE.with(|s| {
+                with_state(hwnd, |s| {
                     if let Some(st) = s.borrow_mut().as_mut() {
                         st.surrogates = SurrogateBuffer::default();
                     }
                 });
             }
-            InvalidateRect(hwnd, null(), 0);
+            redraw(hwnd);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
-            STATE.with(|s| {
+            services_ui::close(hwnd);
+            with_state(hwnd, |s| {
                 s.borrow_mut().take();
             });
-            PostQuitMessage(0);
+            if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CHILD == 0 {
+                PostQuitMessage(0);
+            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -816,7 +1238,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 unsafe fn copy_selection(hwnd: HWND) -> bool {
-    let text = STATE.with(|s| {
+    let text = with_state(hwnd, |s| {
         s.borrow()
             .as_ref()
             .map(|st| st.selection.text(st.parser.screen()))
@@ -898,17 +1320,17 @@ unsafe fn clipboard_text(h: HGLOBAL) -> Option<String> {
 }
 
 unsafe fn deliver_paste(hwnd: HWND, text: &str) {
-    let bracketed = STATE.with(|s| {
+    let bracketed = with_state(hwnd, |s| {
         s.borrow()
             .as_ref()
             .map(|st| st.parser.screen().bracketed_paste())
             .unwrap_or(false)
     });
     let framed = paste_frame(text, bracketed);
-    STATE.with(|s| {
+    with_state(hwnd, |s| {
         if let Some(st) = s.borrow_mut().as_mut() {
             st.input(framed.as_bytes());
-            InvalidateRect(hwnd, null(), 0);
+            redraw(hwnd);
         }
     });
 }
@@ -924,7 +1346,7 @@ mod tests {
         unsafe {
             let hwnd = create_window(None);
             assert!(!hwnd.is_null());
-            let mut p = Parser::new(4, 40, 0);
+            let mut p = terminal_responses::parser(4, 40, 0);
             p.process("한글e\u{301}".as_bytes());
             let mut selection = selection::Selection::default();
             selection.begin(0, 1);
@@ -932,10 +1354,18 @@ mod tests {
             let h = clipboard_memory(&selection.text(p.screen()));
             let input = clipboard_text(h).unwrap();
             GlobalFree(h);
-            STATE.with(|s| s.borrow_mut().as_mut().unwrap().parser = Parser::new(4, 40, 0));
+            with_state(hwnd, |s| {
+                s.borrow_mut().as_mut().unwrap().parser = terminal_responses::parser(4, 40, 0)
+            });
             deliver_paste(hwnd, &input);
             assert_eq!(
-                STATE.with(|s| s.borrow().as_ref().unwrap().parser.screen().contents()),
+                with_state(hwnd, |s| s
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .parser
+                    .screen()
+                    .contents()),
                 "한글e\u{301}"
             );
             DestroyWindow(hwnd);
@@ -983,19 +1413,27 @@ mod tests {
             assert_eq!(GetProcessWindowStation(), station);
             let hwnd = create_window(None);
             assert!(!hwnd.is_null());
-            let width = STATE.with(|state| {
+            let width = with_state(hwnd, |state| {
                 let mut borrowed = state.borrow_mut();
                 let st = borrowed.as_mut().unwrap();
-                st.parser = Parser::new(4, 40, 0);
+                st.parser = terminal_responses::parser(4, 40, 0);
                 st.feed("한글A".as_bytes());
                 st.cell_w
             });
             SendMessageW(hwnd, WM_LBUTTONDOWN, 1, 0);
             SendMessageW(hwnd, WM_LBUTTONUP, 0, (width * 4) as isize);
-            STATE.with(|s| s.borrow_mut().as_mut().unwrap().parser = Parser::new(4, 40, 0));
+            with_state(hwnd, |s| {
+                s.borrow_mut().as_mut().unwrap().parser = terminal_responses::parser(4, 40, 0)
+            });
             SendMessageW(hwnd, WM_PASTE, 0, 0);
             assert_eq!(
-                STATE.with(|s| s.borrow().as_ref().unwrap().parser.screen().contents()),
+                with_state(hwnd, |s| s
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .parser
+                    .screen()
+                    .contents()),
                 "한글A"
             );
             DestroyWindow(hwnd);
@@ -1007,7 +1445,9 @@ mod tests {
         unsafe {
             let hwnd = create_window(None);
             assert!(!hwnd.is_null(), "CreateWindowExW failed");
-            STATE.with(|s| s.borrow_mut().as_mut().unwrap().parser = Parser::new(4, 40, 0));
+            with_state(hwnd, |s| {
+                s.borrow_mut().as_mut().unwrap().parser = terminal_responses::parser(4, 40, 0)
+            });
             SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
             SendMessageW(hwnd, WM_IME_CHAR, '한' as usize, 0);
             SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
@@ -1019,7 +1459,7 @@ mod tests {
             for unit in "글e\u{301}😀".encode_utf16() {
                 SendMessageW(hwnd, WM_CHAR, usize::from(unit), 0);
             }
-            STATE.with(|s| {
+            with_state(hwnd, |s| {
                 let state = s.borrow();
                 let st = state.as_ref().unwrap();
                 assert_eq!(st.parser.screen().contents(), "한글e\u{301}😀");
@@ -1057,7 +1497,7 @@ mod tests {
             SendMessageW(hwnd, WM_CHAR, 0xd83d, 0);
             SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
             SendMessageW(hwnd, WM_CHAR, 0xde00, 0);
-            assert!(STATE.with(|s| s
+            assert!(with_state(hwnd, |s| s
                 .borrow()
                 .as_ref()
                 .unwrap()
@@ -1066,7 +1506,7 @@ mod tests {
                 .contents()
                 .ends_with("e\u{301}😀")));
             SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED as usize, 640 | (320 << 16));
-            STATE.with(|s| {
+            with_state(hwnd, |s| {
                 let state = s.borrow();
                 let st = state.as_ref().unwrap();
                 assert_eq!(
@@ -1093,7 +1533,7 @@ mod tests {
 
     #[test]
     fn chunked_hangul() {
-        let mut p = Parser::new(2, 10, 0);
+        let mut p = terminal_responses::parser(2, 10, 0);
         for byte in "한".as_bytes().chunks(1) {
             p.process(byte);
         }
@@ -1105,14 +1545,14 @@ mod tests {
 
     #[test]
     fn combining_sequence_in_one_cell() {
-        let mut p = Parser::new(2, 10, 0);
+        let mut p = terminal_responses::parser(2, 10, 0);
         p.process("e\u{0301}".as_bytes());
         assert_eq!(p.screen().cell(0, 0).unwrap().contents(), "e\u{0301}");
     }
 
     #[test]
     fn cursor_and_hide() {
-        let mut p = Parser::new(4, 8, 0);
+        let mut p = terminal_responses::parser(4, 8, 0);
         p.process(b"ab");
         assert_eq!(p.screen().cursor_position(), (0, 2));
         p.process(b"\x1b[2;3H");
@@ -1125,7 +1565,7 @@ mod tests {
 
     #[test]
     fn resize_changes_size() {
-        let mut p = Parser::new(4, 8, 0);
+        let mut p = terminal_responses::parser(4, 8, 0);
         p.process(b"hello world");
         p.screen_mut().set_size(6, 12);
         assert_eq!(p.screen().size(), (6, 12));
@@ -1133,7 +1573,7 @@ mod tests {
 
     #[test]
     fn wrap_moves_to_next_row() {
-        let mut p = Parser::new(2, 5, 0);
+        let mut p = terminal_responses::parser(2, 5, 0);
         p.process(b"abcdefg");
         // a b c d e on row 0, f g on row 1.
         assert_eq!(p.screen().cell(1, 0).unwrap().contents(), "f");
@@ -1148,7 +1588,7 @@ mod tests {
 
     #[test]
     fn bracketed_paste_flag() {
-        let mut p = Parser::new(2, 10, 0);
+        let mut p = terminal_responses::parser(2, 10, 0);
         assert!(!p.screen().bracketed_paste());
         p.process(b"\x1b[?2004h");
         assert!(p.screen().bracketed_paste());
@@ -1169,24 +1609,41 @@ mod tests {
     }
 
     #[test]
-    fn special_keys_sequences() {
-        assert_eq!(special_key_sequence(VK_UP, false), Some(b"\x1b[A" as &[u8]));
-        assert_eq!(
-            special_key_sequence(VK_LEFT, false),
-            Some(b"\x1b[D" as &[u8])
-        );
-        assert_eq!(special_key_sequence(VK_F1, false), Some(b"\x1bOP" as &[u8]));
-        assert!(special_key_sequence(0x41, false).is_none());
-    }
-
-    #[test]
     fn fixture_contents_present() {
-        let mut p = Parser::new(10, 80, 0);
+        let mut p = terminal_responses::parser(10, 80, 0);
         seed_preview(&mut p);
         let text = screen_text(&p);
         assert!(text.contains("Harbor SSH"));
         assert!(text.contains("한국어"));
         assert!(text.contains("combining"));
+    }
+
+    #[test]
+    fn docking_preserves_independent_terminal_buffers() {
+        unsafe {
+            let first = create_window(None);
+            let second = create_window(None);
+            assert!(!first.is_null() && !second.is_null());
+            let left = create_window_for(first, None);
+            let right = create_window_for(second, None);
+            assert!(!left.is_null() && !right.is_null());
+            SendMessageW(left, WM_CHAR, '갑' as usize, 0);
+            SendMessageW(right, WM_CHAR, '을' as usize, 0);
+            assert_eq!(SetParent(left, second), first);
+            DestroyWindow(first);
+            assert_ne!(IsWindow(left), 0);
+            let screen = |hwnd| {
+                with_state(hwnd, |state| {
+                    state.borrow().as_ref().unwrap().parser.screen().contents()
+                })
+            };
+            assert!(screen(left).contains('갑') && !screen(left).contains('을'));
+            assert!(screen(right).contains('을') && !screen(right).contains('갑'));
+            DestroyWindow(left);
+            assert!(screen(right).contains('을'));
+            DestroyWindow(second);
+            PANES.with(|panes| assert!(panes.borrow().is_empty()));
+        }
     }
 
     #[test]

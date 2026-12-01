@@ -115,7 +115,9 @@ fn run_probe(hwnd: HWND) -> Result<String, String> {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            contents = STATE.with(|s| s.borrow().as_ref().unwrap().parser.screen().contents());
+            contents = with_state(hwnd, |s| {
+                s.borrow().as_ref().unwrap().parser.screen().contents()
+            });
             if contents.contains(KOREAN_TEXT) {
                 let now = std::time::Instant::now();
                 if now.duration_since(*first_seen.get_or_insert(now))
@@ -158,8 +160,8 @@ fn installed_korean_composition() {
         if hwnd.is_null() {
             panic!("create_window(None) returned null HWND");
         }
-        STATE.with(|s| {
-            s.borrow_mut().as_mut().unwrap().parser = vt100::Parser::new(4, 40, 0);
+        with_state(hwnd, |s| {
+            s.borrow_mut().as_mut().unwrap().parser = crate::terminal_responses::parser(4, 40, 0);
         });
         ShowWindow(hwnd, SW_SHOW);
         SetFocus(hwnd);

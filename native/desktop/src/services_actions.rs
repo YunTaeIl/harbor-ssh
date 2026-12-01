@@ -24,9 +24,15 @@ enum Internal {
 pub enum Event {
     Listed(Result<RemoteList, String>),
     Metrics(Result<serde_json::Value, String>),
-    Queued(String),
-    Progress(String),
-    Completed { upload: bool, line: String },
+    Job {
+        id: u64,
+        line: String,
+    },
+    Completed {
+        id: u64,
+        refresh_dir: Option<String>,
+        line: String,
+    },
 }
 
 struct Job {
@@ -36,6 +42,26 @@ struct Job {
     remote: String,
     destination: PathBuf,
     progress: Arc<Mutex<Option<(u64, u64)>>>,
+    last_progress: Option<(u64, u64)>,
+}
+impl Job {
+    fn name(&self) -> String {
+        if self.upload {
+            self.local
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| base_name(&self.remote))
+        } else {
+            base_name(&self.remote)
+        }
+    }
+    fn direction(&self) -> &'static str {
+        if self.upload {
+            "업로드"
+        } else {
+            "다운로드"
+        }
+    }
 }
 
 fn base_name(path: &str) -> String {
@@ -55,24 +81,9 @@ fn fmt_progress(done: u64, total: u64) -> String {
     format!(
         "진행 중: {}% ({} / {})",
         percent.min(100),
-        human(done),
-        human(total)
+        crate::services_tools::size(done as f64),
+        crate::services_tools::size(total as f64)
     )
-}
-
-fn human(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut idx = 0usize;
-    while value >= 1024.0 && idx + 1 < UNITS.len() {
-        value /= 1024.0;
-        idx += 1;
-    }
-    if idx == 0 {
-        format!("{} {}", bytes, UNITS[idx])
-    } else {
-        format!("{:.1} {}", value, UNITS[idx])
-    }
 }
 
 fn summary_line(upload: bool, remote_name: &str, report: &TransferReport) -> String {
@@ -102,7 +113,7 @@ pub struct Actions {
     queue: VecDeque<Job>,
     active: Option<Job>,
     next_id: u64,
-    notes: Vec<String>,
+    notes: Vec<Event>,
 }
 
 impl Actions {
@@ -175,8 +186,12 @@ impl Actions {
             remote: destination,
             destination: PathBuf::new(),
             progress,
+            last_progress: None,
         });
-        self.notes.push(format!("대기 중 (업로드): {}", name));
+        self.notes.push(Event::Job {
+            id,
+            line: format!("업로드 · {name} · 대기"),
+        });
     }
 
     pub fn download(&mut self, remote: String, destination: PathBuf) {
@@ -190,11 +205,15 @@ impl Actions {
             remote,
             destination,
             progress,
+            last_progress: None,
         });
-        self.notes.push(format!("대기 중 (다운로드): {}", name));
+        self.notes.push(Event::Job {
+            id,
+            line: format!("다운로드 · {name} · 대기"),
+        });
     }
 
-    fn alloc_id(&mut self) -> u64 {
+    pub fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         id
@@ -204,8 +223,12 @@ impl Actions {
         self.active.is_some() || !self.queue.is_empty()
     }
 
+    pub fn session(&self) -> (SessionServices, Handle) {
+        (self.service.clone(), self.runtime.clone())
+    }
+
     pub fn poll(&mut self) -> Vec<Event> {
-        let mut events: Vec<_> = self.notes.drain(..).map(Event::Queued).collect();
+        let mut events = std::mem::take(&mut self.notes);
         self.consume_progress(&mut events);
         while let Ok(msg) = self.rx.try_recv() {
             self.handle_internal(msg, &mut events);
@@ -227,24 +250,35 @@ impl Actions {
                 events.push(Event::Metrics(result));
             }
             Internal::Done { id, upload, result } => {
-                if let Some(job) = self.active.take() {
-                    if job.id == id {
-                        if let Ok(mut guard) = job.progress.lock() {
-                            *guard = None;
-                        }
-                        let name = if upload {
-                            job.local
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| base_name(&job.remote))
-                        } else {
-                            base_name(&job.remote)
-                        };
+                if self.active.as_ref().is_some_and(|job| job.id == id) {
+                    if let Some(job) = self.active.take() {
+                        let final_progress = job
+                            .progress
+                            .lock()
+                            .ok()
+                            .and_then(|mut guard| guard.take())
+                            .or(job.last_progress);
+                        let name = job.name();
+                        let refresh_dir = (upload && result.is_ok()).then_some(job.remote);
                         let line = match result {
-                            Ok(report) => summary_line(upload, &name, &report),
+                            Ok(report) => {
+                                let summary = summary_line(upload, &name, &report);
+                                match final_progress {
+                                    Some((done, total)) => format!(
+                                        "{summary} · {} / {}",
+                                        crate::services_tools::size(done as f64),
+                                        crate::services_tools::size(total as f64)
+                                    ),
+                                    None => summary,
+                                }
+                            }
                             Err(err) => error_line(upload, &name, &err),
                         };
-                        events.push(Event::Completed { upload, line });
+                        events.push(Event::Completed {
+                            id,
+                            refresh_dir,
+                            line,
+                        });
                     }
                 }
             }
@@ -252,22 +286,19 @@ impl Actions {
     }
 
     fn consume_progress(&mut self, events: &mut Vec<Event>) {
-        if let Some(job) = self.active.as_ref() {
+        if let Some(job) = self.active.as_mut() {
             let snapshot = job.progress.lock().ok().and_then(|mut g| g.take());
             if let Some((done, total)) = snapshot {
-                let name = if job.upload {
-                    job.local
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| base_name(&job.remote))
-                } else {
-                    base_name(&job.remote)
-                };
-                events.push(Event::Progress(format!(
-                    "{} - {}",
-                    name,
-                    fmt_progress(done, total)
-                )));
+                job.last_progress = Some((done, total));
+                events.push(Event::Job {
+                    id: job.id,
+                    line: format!(
+                        "{} · {} · {}",
+                        job.direction(),
+                        job.name(),
+                        fmt_progress(done, total)
+                    ),
+                });
             }
         }
     }
@@ -285,16 +316,10 @@ impl Actions {
         let progress = job.progress.clone();
         let tx = self.tx.clone();
         let service = self.service.clone();
-        let name = if upload {
-            job.local
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| base_name(&job.remote))
-        } else {
-            base_name(&job.remote)
-        };
-        let kind = if upload { "업로드" } else { "다운로드" };
-        events.push(Event::Queued(format!("시작: {} {}", kind, name)));
+        events.push(Event::Job {
+            id,
+            line: format!("{} · {} · 전송 중", job.direction(), job.name()),
+        });
         let local = job.local.clone();
         let remote = job.remote.clone();
         let destination = job.destination.clone();

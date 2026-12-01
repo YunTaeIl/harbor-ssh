@@ -1,5 +1,18 @@
 use serde_json::{json, Value};
 
+mod decoding;
+mod file;
+mod normalize;
+mod preview;
+mod windterm;
+
+pub use file::preview_file;
+pub use preview::Outcome;
+
+pub fn preview_bytes(bytes: &[u8], basename: &str) -> Outcome {
+    preview::import(&decoding::decode(bytes), basename)
+}
+
 const BUDGET: u64 = 64 * 1024 * 1024;
 
 /// ECMAScript `\s` character class (without `\u0085`, with `\uFEFF`).

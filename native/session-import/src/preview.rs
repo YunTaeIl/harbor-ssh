@@ -174,12 +174,12 @@ pub fn import(text: &str, basename: &str) -> Outcome {
         // The MobaXterm branch MUST use the existing Rust library extraction,
         // never the WindTerm parser.
         let stem = js_parse_name(basename).to_string();
-        let req = harbor_session_import::Request {
+        let req = crate::Request {
             text: text.to_owned(),
             single,
             stem,
         };
-        let Some(mut value) = harbor_session_import::run(&req) else {
+        let Some(mut value) = crate::run(&req) else {
             return Outcome::Fatal;
         };
         let skipped = value.get("skipped").and_then(Value::as_u64).unwrap_or(0);

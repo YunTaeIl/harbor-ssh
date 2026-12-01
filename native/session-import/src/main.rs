@@ -5,11 +5,6 @@ use std::process::ExitCode;
 use harbor_session_import::{parse_request, run, Request};
 use serde_json::Value;
 
-mod decoding;
-mod normalize;
-mod preview;
-mod windterm;
-
 const MAX_LEGACY_INPUT: u64 = 96 * 1024 * 1024;
 const MAX_IMPORT_INPUT: u64 = 64 * 1024 * 1024;
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
@@ -83,16 +78,15 @@ fn import_mode(basename: &str) -> ExitCode {
     let Some(bytes) = read_bounded(MAX_IMPORT_INPUT) else {
         return ExitCode::FAILURE;
     };
-    let text = decoding::decode(&bytes);
-    match preview::import(&text, basename) {
-        preview::Outcome::Ok(value) => {
+    match harbor_session_import::preview_bytes(&bytes, basename) {
+        harbor_session_import::Outcome::Ok(value) => {
             if write_line(&value) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
             }
         }
-        preview::Outcome::Domain(code) => {
+        harbor_session_import::Outcome::Domain(code) => {
             let envelope = serde_json::json!({ "error": code });
             if write_line(&envelope) {
                 ExitCode::SUCCESS
@@ -100,7 +94,7 @@ fn import_mode(basename: &str) -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        preview::Outcome::Fatal => ExitCode::FAILURE,
+        harbor_session_import::Outcome::Fatal => ExitCode::FAILURE,
     }
 }
 
