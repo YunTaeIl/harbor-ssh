@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Harbor SSH</title>
+<link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css"><link rel="stylesheet" href="style.css"></head><body>
+<aside id="sidebar"><div class="brand"><span class="mark">❯<i></i></span><strong>Harbor SSH</strong></div>
+<button id="homeNav" class="nav active"><i data-icon="grid"></i>세션 보관함</button>
+<div class="sideheading">저장한 세션<button id="sideAdd" class="icon" title="새 세션" aria-label="새 세션"><i data-icon="plus"></i></button></div>
+<div id="sidebarList"></div><section id="monitor" hidden><div class="monitorhead"><h2>서버 상태</h2><span id="monitorState"></span></div><div id="metrics"></div></section><div class="sidefoot"><span class="indicator"></span><span id="connectionCount">활성 연결 0개</span></div></aside><div class="splitter vertical" id="sidebarSplit" role="separator" aria-label="사이드바 너비" aria-orientation="vertical" tabindex="0"></div>
+<main><header><button id="sidebarToggle" class="icon" title="사이드바 접기" aria-label="사이드바 접기" aria-controls="sidebar" aria-expanded="true"><i data-icon="sidebar"></i></button><button id="homeTab" class="tab active"><i data-icon="grid"></i>보관함</button><div id="tabs"></div><div class="workspaceActions"><button id="quickOpen" class="icon" title="세션 빠른 전환 (Ctrl+P)" aria-label="세션 빠른 전환"><i data-icon="search"></i></button><button id="presetsOpen" title="작업공간 프리셋">프리셋</button></div></header>
+<section id="library"><div class="heading"><div><h1>세션 보관함</h1></div>
+<div class="libraryActions"><button id="importOpen">가져오기</button><button id="folderNew"><i data-icon="folder"></i>새 폴더</button><button class="primary" id="new"><i data-icon="plus"></i>새 세션</button></div></div>
+<div class="toolbar"><div class="folderTools"><select id="scope" aria-label="보관함 폴더"></select><b id="profileCount">0</b><button class="icon" id="folderEdit" title="폴더 편집" aria-label="폴더 편집" hidden><i data-icon="edit"></i></button><button class="icon" id="folderDelete" title="폴더 삭제" aria-label="폴더 삭제" hidden><i data-icon="trash"></i></button></div><label class="search"><i data-icon="search"></i><input id="search" placeholder="이름, 호스트로 검색" aria-label="세션 검색"></label></div>
+<div id="profiles"></div></section>
+<section id="workspace" hidden><div id="workHead"><div><h2 id="workName"></h2><code id="workAddress"></code></div>
+<div class="actions"><span id="workStatus"></span><select id="paneMode" aria-label="터미널 배치" title="터미널 배치"><option value="one">단일 화면</option><option value="columns">좌우 2분할</option><option value="rows">상하 2분할</option><option value="four">4분할</option></select><button id="detachTab">새 창으로</button><button id="dockTab" hidden>본창으로</button><button id="batchToggle" title="여러 세션에 명령 보내기" aria-expanded="false">동시 명령</button><button id="reconnect" hidden>다시 연결</button><button id="toggleFiles" aria-controls="filesColumn">파일 창 접기</button><button id="closeTab">탭 닫기</button></div></div>
+<div id="panels"><section id="terminalColumn"><div id="terminalArea"></div>
+<form id="batchForm" hidden><button type="button" id="targetPicker">대상 선택</button><input id="batchCommand" aria-label="동시 실행 명령" placeholder="선택한 세션에 보낼 명령" autocomplete="off" spellcheck="false"><button class="primary" id="sendBatch">전송</button></form>
+</section><div class="splitter vertical" id="fileSplit" role="separator" aria-label="원격 파일 창 너비" aria-orientation="vertical" tabindex="0"></div><section id="filesColumn">
+<div class="fileheading"><h2><i data-icon="folder"></i>원격 파일</h2><div class="actions"><button id="pickUpload">파일 올리기</button><button id="pickFolder">폴더 올리기</button></div></div>
+<section id="fileArea"><div id="remotePane"><div class="pathrow"><button class="icon" id="remoteUp" title="상위 폴더"><i data-icon="up"></i></button><input id="remotePath" aria-label="원격 경로" spellcheck="false"><button class="icon" id="favoriteToggle" aria-label="현재 경로 즐겨찾기">☆</button><button class="icon" id="favoriteOpen" title="즐겨찾는 경로" aria-label="즐겨찾는 경로">▾</button><button class="icon" id="remoteRefresh" title="새로 고침"><i data-icon="refresh"></i></button></div>
+<div class="filetable"><div class="columns filelabels"><span>이름</span><span>권한</span><span>수정 날짜</span><span>크기</span><span></span></div><div id="remoteList"></div></div></div>
+<div id="downloadSettings"><span>버튼 저장 위치</span><code id="downloadPath"></code><button id="chooseDownload" title="다운로드 버튼의 저장 위치 변경">변경</button></div></section></section></div>
+<div id="transferbar"><span id="transferText"></span><button id="transferLog">전송 기록</button></div></section></main>
+<dialog id="folderDialog"><form id="folderForm"><div class="dialoghead"><h2 id="folderTitle"></h2><button type="button" class="icon dismiss" aria-label="닫기">×</button></div><label>이름<input name="folderName" required></label><label>상위 폴더<select name="parentId"></select></label><p class="error" id="folderError" role="alert"></p><footer><button type="button" class="dismiss">취소</button><button type="submit" class="primary">저장</button></footer></form></dialog>
+<dialog id="importDialog"><div class="dialoghead"><h2>세션 가져오기</h2><button class="icon dismiss" aria-label="닫기">×</button></div>
+<p class="importHelp">MobaXterm의 .mxtsessions, .moba, MobaXterm.ini 또는 WindTerm의 user.sessions를 선택하세요.</p>
+<div class="importSource"><select id="importSource" aria-label="발견한 설정 파일" hidden></select><button id="browseImport">파일 선택…</button></div>
+<p id="importInfo" role="status"></p><div id="importPreview" hidden><label class="destLabel">저장할 위치<select id="importFolder"></select></label><label class="importCheck"><input type="checkbox" id="importAll">전체 선택</label><div id="importRows"></div>
+<p class="importHelp">이름, 주소, 포트, 사용자 이름, 폴더를 가져옵니다. 개인 키는 Windows 로컬 절대 경로만 연결합니다. 비밀번호는 접속할 때 입력하세요. 프록시·점프 호스트·터널 설정은 가져오기에서 제외됩니다.</p></div>
+<footer><button class="dismiss">취소</button><button id="importApply" class="primary" disabled>가져오기</button></footer></dialog>
+<dialog id="targetDialog"><div class="dialoghead"><h2>명령을 보낼 세션</h2><button class="icon dismiss" title="닫기">×</button></div><div id="targets"></div><footer><button id="selectAll">전체 선택</button><button class="primary dismiss">완료</button></footer></dialog>
+<dialog id="editor"><form id="profileForm"><div class="dialoghead"><h2 id="editTitle">새 세션</h2><button type="button" class="icon dismiss" title="닫기">×</button></div>
+<label>폴더<select name="folderId"></select></label>
+<label>세션 이름<input name="name" required placeholder="예: 개발 서버" autofocus></label>
+<div class="formrow"><label>호스트<input name="host" required placeholder="호스트 이름 또는 IP 주소" spellcheck="false"></label><label class="port">포트<input name="port" type="number" min="1" max="65535" value="22" required></label></div>
+<label>사용자 이름<input name="user" required placeholder="예: ubuntu" spellcheck="false"></label>
+<label>인증 방식<select name="auth"><option value="password">비밀번호</option><option value="key">개인 키 파일</option></select></label>
+<label id="keyRow" hidden>개인 키<div class="keypicker"><input name="keyFile" placeholder="개인 키 경로"><button id="pickKey" type="button">찾아보기</button></div></label>
+<label><span id="secretLabel">비밀번호</span><input name="password" type="password" autocomplete="off" placeholder="접속할 때 입력 가능"></label>
+<label class="check"><input name="remember" type="checkbox" checked>이 Windows 계정에 인증 정보 저장</label>
+<p class="error" id="formError" hidden></p><footer><button type="button" class="dismiss">취소</button><button type="submit" value="save">저장</button><button class="primary" type="submit" value="connect">저장 후 연결</button></footer>
+</form></dialog>
+<dialog id="credential"><form id="loginForm"><div class="dialoghead"><h2>세션 연결</h2><button type="button" class="icon dismiss">×</button></div><p id="loginHost"></p><label><span id="loginLabel"></span><input id="loginSecret" type="password" autocomplete="off"></label><label class="check"><input id="loginRemember" type="checkbox" checked>연결 성공 후 이 Windows 계정에 저장</label><footer><button type="button" class="dismiss">취소</button><button class="primary">연결</button></footer></form></dialog>
+<dialog id="quickDialog"><div class="dialoghead"><h2>세션 빠른 전환</h2><button class="dismiss icon" aria-label="닫기">×</button></div><input id="quickSearch" class="wideInput" placeholder="세션 이름, 호스트 또는 사용자" aria-label="세션 찾기" autocomplete="off"><div id="quickList"></div></dialog>
+<dialog id="presetDialog"><div class="dialoghead"><h2>작업공간 프리셋</h2><button class="dismiss icon" aria-label="닫기">×</button></div><div id="presetList"></div><form id="presetForm"><label>현재 작업공간 저장<input name="presetName" placeholder="예: 운영 점검" required></label><button class="primary" type="submit">프리셋 저장</button></form><p class="error" id="presetError"></p></dialog>
+<dialog id="favoriteDialog"><div class="dialoghead"><h2>즐겨찾는 경로</h2><button class="dismiss icon" aria-label="닫기">×</button></div><p id="favoriteServer"></p><div id="favoriteList"></div></dialog>
+<dialog id="history"><div class="dialoghead"><h2>전송 기록</h2><button class="icon dismiss" title="닫기">×</button></div><div id="jobs"></div></dialog>
+<dialog id="confirm"><form method="dialog"><h2 id="confirmTitle"></h2><p id="confirmBody"></p><footer><button value="cancel" autofocus>취소</button><button id="confirmYes" class="primary" value="yes"></button></footer></form></dialog>
+<div id="toast" role="status" hidden></div><script src="../node_modules/@xterm/xterm/lib/xterm.js"></script><script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script><script src="layout.js"></script><script src="workspace.js"></script><script src="library.js"></script><script src="shortcuts.js"></script><script src="ui.js"></script><script src="windows.js"></script></body></html>
+

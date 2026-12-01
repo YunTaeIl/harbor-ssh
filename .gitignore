@@ -1,0 +1,11 @@
+node_modules/
+dist/
+native/bin/
+.env
+.env.*
+sessions.json
+MobaXterm.ini
+*.mxtsessions
+*.ppk
+*.pem
+*.key
