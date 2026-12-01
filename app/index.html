@@ -39,6 +39,8 @@
 <label id="keyRow" hidden>개인 키<div class="keypicker"><input name="keyFile" placeholder="개인 키 경로"><button id="pickKey" type="button">찾아보기</button></div></label>
 <label><span id="secretLabel">비밀번호</span><input name="password" type="password" autocomplete="off" placeholder="접속할 때 입력 가능"></label>
 <label class="check"><input name="remember" type="checkbox" checked>이 Windows 계정에 인증 정보 저장</label>
+<label class="check"><input name="monitor" type="checkbox" checked>서버 상태 표시 (접속 중 서버에서 측정 명령을 주기적으로 실행)</label>
+<div id="hostKeyRow" hidden><span>저장된 서버 키</span><code id="hostKeyText"></code><button type="button" id="forgetHostKey">삭제</button></div>
 <p class="error" id="formError" hidden></p><footer><button type="button" class="dismiss">취소</button><button type="submit" value="save">저장</button><button class="primary" type="submit" value="connect">저장 후 연결</button></footer>
 </form></dialog>
 <dialog id="credential"><form id="loginForm"><div class="dialoghead"><h2>세션 연결</h2><button type="button" class="icon dismiss">×</button></div><p id="loginHost"></p><label><span id="loginLabel"></span><input id="loginSecret" type="password" autocomplete="off"></label><label class="check"><input id="loginRemember" type="checkbox" checked>연결 성공 후 이 Windows 계정에 저장</label><footer><button type="button" class="dismiss">취소</button><button class="primary">연결</button></footer></form></dialog>

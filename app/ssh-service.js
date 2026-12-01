@@ -58,7 +58,10 @@ async function connect({ id, profile, cols, rows }) {
     })
     function verify(keyBytes, done) {
       const fingerprint = 'SHA256:' + createHash('sha256').update(keyBytes).digest('base64').replace(/=+$/, '')
-      c.verify = error => { if (error) reason = error; done(!error) }
+      c.verify = (ok, error) => {
+        if (ok !== true) reason = error || '서버 키를 확인하지 못했습니다.'
+        done(ok === true)
+      }
       port.postMessage({ type:'verify', id, fingerprint })
     }
     client.connect({ host: profile.host, port: profile.port, username: profile.user,
@@ -101,7 +104,7 @@ handle('transfer', async (id, direction, src, dest, job) => {
 port.on('message',async ({data:msg})=>{
   if (msg.type === 'verify') {
     const c = connections.get(msg.id)
-    if (c?.verify) { const done = c.verify; delete c.verify; done(msg.error) }
+    if (c?.verify) { const done = c.verify; delete c.verify; done(msg.ok, msg.error) }
     return
   }
   if (msg.type === 'stop') {

@@ -62,12 +62,18 @@ function parse(output) {
 }
 
 async function sample(c) {
+  // A host that never produced a reading is probed twice at most; repeating
+  // unknown commands forever only fills its audit log.
+  if (c.unsupported) return { unavailable:true, stopped:true }
+  const miss = () => { if (!c.platform && (c.misses = (c.misses || 0) + 1) >= 2) c.unsupported = true }
   let result
-  for (const platform of c.platform ? [c.platform] : ['linux','windows']) {
-    const data = parse(await collect(c, platform === 'linux' ? linux : windows))
-    if (Object.keys(data).length) { result = data; c.platform = platform; break }
-  }
-  if (!result) return { unavailable:true }
+  try {
+    for (const platform of c.platform ? [c.platform] : ['linux','windows']) {
+      const data = parse(await collect(c, platform === 'linux' ? linux : windows))
+      if (Object.keys(data).length) { result = data; c.platform = platform; break }
+    }
+  } catch (err) { miss(); throw err }
+  if (!result) { miss(); return { unavailable:true, stopped:!!c.unsupported } }
   const now = performance.now(), prev = c.previous
   c.previous = { ...result, now }
   let cpu = result.cpu?.[0] ?? null, network = null

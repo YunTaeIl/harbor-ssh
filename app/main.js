@@ -19,13 +19,14 @@ function showRoot() {
 app.on('before-quit',()=>{ quitting = true })
 
 async function verify(proc,id,fingerprint) {
-  let error
+  // The connection proceeds only on an explicit ok; any failure here must reject the key.
+  let ok = false, error
   try {
     const profile = profiles.get(id)
     if (!profile) throw Error('연결이 종료되었습니다.')
-    const endpoint = JSON.stringify([profile.host.toLowerCase(),profile.port])
+    const endpoint = store.endpoint(profile.host,profile.port)
     const known = store.hostKey(endpoint)
-    if (known && known !== fingerprint) throw Error('저장된 서버 키와 지문이 다릅니다. 서버 관리자에게 확인하세요. 새 지문: '+fingerprint)
+    if (known && known !== fingerprint) throw Error('저장된 서버 키와 지문이 다릅니다. 서버 관리자에게 확인하세요. 서버 키를 교체한 것이 확실하면 세션 편집에서 저장된 서버 키를 삭제한 뒤 다시 연결하세요. 새 지문: '+fingerprint)
     if (!known) {
       const {response} = await dialog.showMessageBox(viewWindow(profile.windowKey),{type:'question',title:'서버 키 확인',
         message:'이 서버를 신뢰하시겠습니까?',detail:profile.host+':'+profile.port+'\n\n서버 관리자에게 받은 SHA-256 지문과 비교하세요.\n'+fingerprint,
@@ -33,8 +34,9 @@ async function verify(proc,id,fingerprint) {
       if (response!==1 || profiles.get(id)!==profile) throw Error('서버 키 신뢰를 취소했습니다.')
       store.trust(endpoint,fingerprint)
     }
-  } catch(err) { error=err.message }
-  if (service===proc) proc.postMessage({type:'verify',id,error})
+    ok = true
+  } catch(err) { error=err.message || '서버 키를 확인하지 못했습니다.' }
+  if (service===proc) proc.postMessage({type:'verify',id,ok,error})
 }
 function persistLogin(id) {
   const entry=profiles.get(id)
@@ -125,8 +127,13 @@ handle('applyImport',(key,token,indices,parentId)=>{
   return result
 })
 handle('cancelImport',key=>{previews.delete(key)})
-handle('save', store.save)
+handle('save', async input => {
+  const saved = await store.save(input)
+  for (const entry of profiles.values()) if (entry.profileId === saved.id) entry.monitor = saved.monitor !== false
+  return saved
+})
 handle('remove', store.remove)
+handle('forgetHostKey', store.forgetHost)
 handle('connect',async ({id,profileId,password,cols,rows,windowKey,remember})=>{
   if (profiles.has(id)) throw Error('이미 열린 연결입니다.')
   const marker={}
@@ -135,12 +142,14 @@ handle('connect',async ({id,profileId,password,cols,rows,windowKey,remember})=>{
     const profile=await store.credentials(profileId,password)
     if (profiles.get(id)!==marker) throw Error('연결이 종료되었습니다.')
     const pendingLogin=typeof remember==='boolean'?{profile,remember}:null
-    profiles.set(id,{host:profile.host,port:profile.port,windowKey,pendingLogin})
+    profiles.set(id,{host:profile.host,port:profile.port,windowKey,pendingLogin,profileId:profile.id,monitor:profile.monitor!==false})
     return await request('connect',{id,profile,cols,rows})
   } catch(err) { profiles.delete(id); throw err }
 })
 handle('disconnect',id=>{ profiles.delete(id); if (service) return request('disconnect',id) })
-for (const name of ['input','resize','metrics','remote','transfer']) handle(name,(...args)=>request(name,...args))
+for (const name of ['input','resize','remote','transfer']) handle(name,(...args)=>request(name,...args))
+// Status sampling runs commands on the server, so the session's opt-out is enforced here too.
+handle('metrics',id=>profiles.get(id)?.monitor===false ? {disabled:true} : request('metrics',id))
 handle('dragOut',(id,src,job,windowKey)=>{
   const exe=app.isPackaged ? path.join(process.resourcesPath,'HarborDrag.exe') : path.join(__dirname,'..','native','bin','HarborDrag.exe')
   return request('dragOut',id,src,job,viewWindow(windowKey).getNativeWindowHandle().readBigUInt64LE().toString(),exe)

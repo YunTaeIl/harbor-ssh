@@ -207,7 +207,8 @@ function setupWorkspaceTools(window,ctx) {
   function drawMetrics(t) {
     const m = t.sample || {}, root = $('metrics')
     root.replaceChildren()
-    $('monitorState').textContent = t.status !== 'ready' ? labels[t.status] : m.unavailable ? '조회 불가' : !t.sample ? '측정 중' : '실시간'
+    const off = !monitorOn(t)
+    $('monitorState').textContent = t.status !== 'ready' ? labels[t.status] : off ? '꺼짐' : m.unavailable ? '조회 불가' : !t.sample ? '측정 중' : '실시간'
     const capacity = pair => pair ? bytes(pair[0])+' / '+bytes(pair[1]) : '—'
     const percent = pair => pair?.[1] ? pair[0]*100/pair[1] : null
     for (const [label,value,level] of [
@@ -224,16 +225,26 @@ function setupWorkspaceTools(window,ctx) {
       }
       root.append(row)
     }
-    root.title = m.unavailable ? '서버에서 측정값을 읽을 수 없습니다.' : '디스크는 시스템 볼륨, 네트워크는 전체 인터페이스 합계입니다.'
+    root.title = off ? '세션 편집에서 서버 상태 표시를 켜면 측정합니다.' : m.unavailable ? '서버에서 측정값을 읽을 수 없습니다.' : '디스크는 시스템 볼륨, 네트워크는 전체 인터페이스 합계입니다.'
+  }
+  // The saved session decides, so editing it takes effect on tabs that are already open.
+  function monitorOn(t) {
+    return (ctx.profiles.find(p => p.id === t.profile.id) || t.profile).monitor !== false
   }
   async function pollMetrics(t) {
     if (t !== ctx.active || t.status !== 'ready' || t.sampling || t.nextSample > Date.now()) return
+    if (!monitorOn(t)) {
+      if (!t.monitorOff || t.sample) { t.monitorOff = true; t.sample = null; drawMetrics(t) }
+      return
+    }
+    t.monitorOff = false
     t.sampling = true
     try {
-      t.sample = await api.metrics(t.id)
+      const sample = await api.metrics(t.id)
+      t.sample = sample.disabled ? null : sample
     } catch { t.sample = {unavailable:true} }
     finally {
-      t.sampling = false; t.nextSample = Date.now()+(t.sample?.unavailable ? 30000 : 2500)
+      t.sampling = false; t.nextSample = t.sample?.stopped ? Infinity : Date.now()+(t.sample?.unavailable ? 30000 : 2500)
       if (t.owner?.active === t && t.status === 'ready') t.owner.tools.drawMetrics(t)
     }
   }

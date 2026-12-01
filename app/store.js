@@ -54,7 +54,7 @@ async function save(input) {
     prev.auth === auth && prev.keyFile === keyFile
   const folderId = input.folderId ?? prev?.folderId ?? ''
   requireFolder(data,folderId)
-  const session = { autoRemember:!!input.remember, keyUnlocked:!!(input.remember && sameIdentity && prev.keyUnlocked),
+  const session = { monitor:input.monitor!==false, autoRemember:!!input.remember, keyUnlocked:!!(input.remember && sameIdentity && prev.keyUnlocked),
     credentialVersion:randomUUID(), folderId, id: prev?.id || randomUUID(), name, host, port, user, auth, keyFile,
     secret: input.remember ? encrypted || (sameIdentity ? prev.secret : null) : null }
   if (prev) data.sessions[data.sessions.indexOf(prev)] = session
@@ -77,7 +77,14 @@ function remove(id) {
   write(data)
 }
 
+const endpoint = (host, port) => JSON.stringify([host.toLowerCase(), port])
 function hostKey(host) { return read().hosts[host] }
+function forgetHost(id) {
+  const data = read(), session = data.sessions.find(item => item.id === id)
+  if (!session) throw Error('이 세션은 이미 삭제되었습니다.')
+  delete data.hosts[endpoint(session.host, session.port)]
+  write(data)
+}
 function trust(host, fingerprint) {
   const data = read()
   if (data.hosts[host] && data.hosts[host] !== fingerprint) throw Error('서버 키가 변경되었습니다.')
@@ -87,7 +94,8 @@ function trust(host, fingerprint) {
 
 function library() {
   const data=read()
-  return {folders:data.folders, sessions:data.sessions.map(publicProfile), presets:data.presets || [], favorites:data.favorites || {}}
+  const sessions=data.sessions.map(s=>({...publicProfile(s), hostKey:data.hosts[endpoint(s.host,s.port)] || ''}))
+  return {folders:data.folders, sessions, presets:data.presets || [], favorites:data.favorites || {}}
 }
 
 function requireFolder(data,id) {
@@ -202,5 +210,5 @@ function removePreset(id) {
   data.presets=(data.presets || []).filter(p=>p.id!==id)
   write(data)
 }
-module.exports = { rememberLogin, setFavorite, savePreset, removePreset, library, folderSave, folderRemove, moveProfile, importProfiles, save, remove, credentials, hostKey, trust, list: () => read().sessions.map(publicProfile) }
+module.exports = { endpoint, forgetHost, rememberLogin, setFavorite, savePreset, removePreset, library, folderSave, folderRemove, moveProfile, importProfiles, save, remove, credentials, hostKey, trust, list: () => read().sessions.map(publicProfile) }
 
