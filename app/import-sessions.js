@@ -104,11 +104,28 @@ async function discover({home,documents,appData}) {
 async function preview(file) {
   const info=await fs.stat(file)
   if (!info.isFile() || info.size>64*1024*1024) throw Error('64 MiB 이하의 세션 파일을 선택하세요.')
-  const text=decode(await fs.readFile(file))
-  const single=path.extname(file).toLowerCase()==='.moba'
-  const moba=isMoba(text,single)
-  const raw=moba ? await native.extract(text,single,path.parse(file).name) : null
-  return {...parseDetected(text,file,single,moba,raw),filename:path.basename(file)}
+  const bytes=await fs.readFile(file)
+  const filename=path.basename(file)
+  let nativeResult
+  try {
+    nativeResult=await native.extract(bytes, filename)
+  } catch {
+    // Transport/protocol failure: decode once and decide whether JS fallback is allowed.
+    const decoded=decode(bytes)
+    const moba=isMoba(decoded, path.extname(file).toLowerCase() === '.moba')
+    if (moba) throw Error('세션 파일을 처리할 수 없습니다.')
+    return {...parse(decoded, file), filename}
+  }
+  if (nativeResult) {
+    if (nativeResult.error) {
+      if (nativeResult.error==='invalid-format') throw Error('지원하는 세션 형식이 아닙니다. MobaXterm 북마크 파일이나 WindTerm의 user.sessions를 선택하세요.')
+      if (nativeResult.error==='missing-sessions') throw Error('WindTerm 세션 목록을 찾을 수 없습니다.')
+    }
+    const {source,rows,skipped}=nativeResult
+    return {source,rows,skipped,filename}
+  }
+  const text=decode(bytes)
+  return {...parse(text, file), filename}
 }
 
 module.exports={discover,preview,parse}

@@ -16,11 +16,27 @@ function sanitized() {
   return Error('세션 파일을 처리할 수 없습니다.')
 }
 
-async function runRust(text, single, stem) {
+function validate(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return false
+  if (result.source !== 'MobaXterm' && result.source !== 'WindTerm') return false
+  if (!Array.isArray(result.rows)) return false
+  if (!Number.isSafeInteger(result.skipped) || result.skipped < 0) return false
+  for (const row of result.rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return false
+    if (typeof row.name !== 'string' || typeof row.host !== 'string' || typeof row.user !== 'string') return false
+    if (!Number.isInteger(row.port) || row.port < 1 || row.port > 65535) return false
+    if (!Array.isArray(row.group) || row.group.some(g => typeof g !== 'string')) return false
+    if (typeof row.keyFile !== 'string') return false
+    if (typeof row.needsKey !== 'boolean') return false
+  }
+  return true
+}
+
+async function runRust(bytes, filename) {
   return await new Promise((resolve, reject) => {
     let child
     try {
-      child = spawn(helperPath(), [], {windowsHide: true, stdio: ['pipe', 'pipe', 'ignore']})
+      child = spawn(helperPath(), ['--import', filename], {windowsHide: true, stdio: ['pipe', 'pipe', 'ignore']})
     } catch {
       reject(sanitized()); return
     }
@@ -57,30 +73,35 @@ async function runRust(text, single, stem) {
       let parsed
       try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) }
       catch { reject(sanitized()); return }
-      const records = parsed && parsed.records
-      const skipped = parsed && parsed.skipped
-      if (!Array.isArray(records) || !Number.isInteger(skipped) || skipped < 0) { reject(sanitized()); return }
-      for (const r of records) {
-        if (!Array.isArray(r) || r.length !== 6 || r.some(v => typeof v !== 'string')) { reject(sanitized()); return }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { reject(sanitized()); return }
+      const hasResult = Object.prototype.hasOwnProperty.call(parsed, 'result')
+      const hasError = Object.prototype.hasOwnProperty.call(parsed, 'error')
+      if (hasResult === hasError) { reject(sanitized()); return }
+      if (hasError) {
+        if (parsed.error === 'invalid-format' || parsed.error === 'missing-sessions') {
+          resolve({error: parsed.error}); return
+        }
+        reject(sanitized()); return
       }
-      resolve({records, skipped})
+      if (validate(parsed.result)) { resolve(parsed.result); return }
+      reject(sanitized())
     })
     try {
-      child.stdin.end(JSON.stringify({text, single, stem}), 'utf8')
+      child.stdin.end(bytes)
     } catch {
       fail()
     }
   })
 }
 
-async function extract(text, single, stem) {
+async function extract(bytes, filename) {
   const backend = process.env.HARBOR_IMPORT_BACKEND
   if (backend === 'js') return null
   if (backend === 'rust') {
-    try { return await runRust(text, single, stem) }
+    try { return await runRust(bytes, filename) }
     catch { throw sanitized() }
   }
-  try { return await runRust(text, single, stem) }
+  try { return await runRust(bytes, filename) }
   catch { return null }
 }
 
