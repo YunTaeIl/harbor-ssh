@@ -4,6 +4,7 @@
   "version": "1.5.0",
   "description": "Windows용 SSH 터미널 및 SFTP 파일 전송 도구",
   "author": "Harbor SSH",
+  "license": "MIT",
   "private": true,
   "main": "app/main.js",
   "scripts": {
@@ -40,6 +41,10 @@
       "icon": "app/icon.ico"
     },
     "extraResources": [
+      {
+        "from": "LICENSE",
+        "to": "Harbor-SSH-LICENSE.txt"
+      },
       {
         "from": "native/bin/HarborDrag.exe",
         "to": "HarborDrag.exe"

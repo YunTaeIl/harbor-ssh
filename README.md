@@ -66,3 +66,11 @@ npm.cmd run build
 
 인터페이스에는 동봉한 Pretendard를 사용합니다. 터미널에는 열 정렬을 위해 고정폭 글꼴을 우선 적용합니다.
 
+## 저작권 및 라이선스
+
+Copyright (c) 2026 YunTaeIl
+
+Harbor SSH의 자체 코드와 문서는 MIT 라이선스로 배포합니다. 사용·수정·상업적 이용과 재배포가 가능하며, 복사본이나 소프트웨어의 상당 부분을 배포할 때에는 저작권 표시와 라이선스 고지를 함께 포함해야 합니다. [MIT 라이선스 전문](LICENSE)
+
+동봉한 Pretendard 글꼴의 저작권자는 Kil Hyung-jin이며, 글꼴에는 SIL Open Font License 1.1이 적용됩니다. 다른 외부 라이브러리에는 각 배포본에 명시된 라이선스가 적용됩니다. [Pretendard 라이선스 전문](app/fonts/OFL.txt)
+
