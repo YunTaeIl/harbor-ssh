@@ -1,6 +1,7 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ptr::null_mut;
 
+use crate::drag_preview::{Preview, Source};
 use serde_json::json;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
@@ -49,6 +50,7 @@ struct Drag {
 
 thread_local! {
     static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
+    static TAB_PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) };
 }
 
 fn message_point(lparam: LPARAM) -> POINT {
@@ -61,13 +63,15 @@ fn message_point(lparam: LPARAM) -> POINT {
 unsafe fn begin(drag: Drag) {
     SetCapture(drag.owner);
     if GetCapture() == drag.owner {
+        TAB_PREVIEW.take();
         DRAG.set(Some(drag));
     }
 }
 
-unsafe fn cancel(owner: HWND) {
+pub(super) unsafe fn cancel(owner: HWND) {
     if DRAG.get().is_some_and(|drag| drag.owner == owner) {
         DRAG.set(None);
+        TAB_PREVIEW.take();
         if GetCapture() == owner {
             ReleaseCapture();
         }
@@ -287,16 +291,15 @@ pub unsafe fn mouse(hwnd: HWND, message: u32, lparam: LPARAM) -> bool {
     }
     let mut point = message_point(lparam);
     match (message, drag.gesture) {
-        (
-            WM_MOUSEMOVE,
-            Gesture::Tab {
-                id,
-                start,
-                dragged: false,
-            },
-        ) => {
+        (WM_MOUSEMOVE, Gesture::Tab { id, start, dragged }) => {
             ClientToScreen(hwnd, &mut point);
-            if moved(start, point) {
+            if dragged {
+                TAB_PREVIEW.with_borrow(|preview| {
+                    if let Some(preview) = preview {
+                        preview.follow(point);
+                    }
+                });
+            } else if moved(start, point) {
                 DRAG.set(Some(Drag {
                     owner: hwnd,
                     gesture: Gesture::Tab {
@@ -305,6 +308,24 @@ pub unsafe fn mouse(hwnd: HWND, message: u32, lparam: LPARAM) -> bool {
                         dragged: true,
                     },
                 }));
+                let preview = desk(hwnd).and_then(|current| {
+                    let chrome = current.chrome?;
+                    let index = current.tabs.iter().position(|tab| tab.id == id)?;
+                    let bounds = chrome.tab_bounds(index)?;
+                    Preview::new(
+                        hwnd,
+                        Source {
+                            window: chrome.tab,
+                            bounds,
+                            pressed: start,
+                        },
+                        point,
+                        &[],
+                    )
+                });
+                if GetCapture() == hwnd {
+                    TAB_PREVIEW.replace(preview);
+                }
                 SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
             }
         }
@@ -358,7 +379,6 @@ pub unsafe fn mouse(hwnd: HWND, message: u32, lparam: LPARAM) -> bool {
                 remember_sidebar(hwnd);
             }
         }
-        (WM_MOUSEMOVE, Gesture::Tab { dragged: true, .. }) => {}
         _ => return false,
     }
     true

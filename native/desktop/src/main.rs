@@ -25,11 +25,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 mod connection;
+mod drag_preview;
 mod fonts;
 #[cfg(test)]
 mod ime_probe;
 mod library_ui;
 mod local_console;
+mod message_dialog;
 mod metrics_view;
 mod pane;
 mod placement;
@@ -41,7 +43,6 @@ mod services_preferences;
 mod services_table;
 mod services_tools;
 mod services_ui;
-mod session_close_dialog;
 mod shell_drag;
 mod terminal_color_dialog;
 mod terminal_contrast;
@@ -60,6 +61,7 @@ const COLS: u16 = 100;
 const SCROLLBACK_ROWS: usize = 6000;
 const MAX_ROWS: u16 = 200;
 const MAX_COLS: u16 = 400;
+const TERMINAL_LEFT_PAD: i32 = 7;
 const CF_UNICODETEXT_U32: u32 = 13;
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 const OPEN_SERVICES: usize = 4101;
@@ -250,7 +252,8 @@ impl WindowState {
     }
 
     fn resize(&mut self, w: i32, h: i32) {
-        let cols = ((w / self.cell_w.max(1)) as u16).clamp(1, MAX_COLS);
+        let cols =
+            (((w - TERMINAL_LEFT_PAD).max(0) / self.cell_w.max(1)) as u16).clamp(1, MAX_COLS);
         let rows = ((h / self.cell_h.max(1)) as u16).clamp(1, MAX_ROWS);
         let (cr, cc) = self.parser.screen().size();
         if cr != rows || cc != cols {
@@ -273,7 +276,7 @@ impl WindowState {
         let (rows, cols) = self.parser.screen().size();
         (
             (y.max(0) / self.cell_h).min(i32::from(rows) - 1) as u16,
-            (x.max(0) / self.cell_w).min(i32::from(cols) - 1) as u16,
+            ((x - TERMINAL_LEFT_PAD).max(0) / self.cell_w).min(i32::from(cols) - 1) as u16,
         )
     }
 
@@ -443,7 +446,7 @@ impl WindowState {
                     SetTextColor(hdc, text_color);
                     ExtTextOutW(
                         hdc,
-                        0,
+                        TERMINAL_LEFT_PAD,
                         y,
                         0,
                         null(),
@@ -466,7 +469,7 @@ impl WindowState {
                 // Skip the continuation half of a wide glyph.
                 let wide = cell.is_wide();
                 let span = if wide { 2 } else { 1 };
-                let x = (col as i32) * cw;
+                let x = TERMINAL_LEFT_PAD + (col as i32) * cw;
                 let y = (row as i32) * ch;
                 let mut rc = RECT {
                     left: x,
@@ -475,7 +478,8 @@ impl WindowState {
                     bottom: y + ch,
                 };
                 let mut bg = vt_to_gdi(cell.bgcolor(), background, &palette);
-                let mut fg = vt_to_gdi(cell.fgcolor(), foreground, &palette);
+                let (color, bold) = settings.foreground_style(cell.fgcolor(), cell.bold());
+                let mut fg = vt_to_gdi(color, foreground, &palette);
                 if cell.inverse() {
                     std::mem::swap(&mut fg, &mut bg);
                 }
@@ -496,7 +500,7 @@ impl WindowState {
                 if let Some(contrast) = &mut contrast {
                     fg = contrast.foreground(fg, bg, contents);
                 }
-                let font = self.fonts.for_cell(cell);
+                let font = self.fonts.for_cell(cell, bold);
                 if current_font != font {
                     SelectObject(hdc, font);
                     current_font = font;
@@ -514,7 +518,7 @@ impl WindowState {
         }
 
         if cursor_visible && cy < rows && cx < cols {
-            let x = (cx as i32) * cw;
+            let x = TERMINAL_LEFT_PAD + (cx as i32) * cw;
             let y = (cy as i32) * ch;
             let mut rc = RECT {
                 left: x,
@@ -528,7 +532,8 @@ impl WindowState {
             if let Some(cell) = screen.cell(cy, cx) {
                 let contents = cell.contents();
                 if !contents.is_empty() {
-                    SelectObject(hdc, self.fonts.for_cell(cell));
+                    let (_, bold) = settings.foreground_style(cell.fgcolor(), cell.bold());
+                    SelectObject(hdc, self.fonts.for_cell(cell, bold));
                     SetTextColor(hdc, background);
                     let mut wbuf: Vec<u16> = contents.encode_utf16().collect();
                     DrawTextW(
@@ -766,13 +771,7 @@ fn main() {
                 .any(|arg| arg == "--session" || arg == "--preview" || arg == "--state-dir")
         {
             if let Err(reason) = workspace::run(preset.as_deref()) {
-                let text: Vec<u16> = reason.encode_utf16().chain(Some(0)).collect();
-                MessageBoxW(
-                    null_mut(),
-                    text.as_ptr(),
-                    w!("Harbor SSH"),
-                    MB_ICONERROR | MB_OK,
-                );
+                message_dialog::notice(null_mut(), "Harbor SSH", &reason);
             }
             connection::shutdown();
             return;
@@ -1144,14 +1143,13 @@ unsafe fn poll_connection(hwnd: HWND) {
                 fingerprint,
                 reply,
             }) => {
-                let message:Vec<u16>=format!("처음 접속하는 서버입니다. 서버 관리자에게 받은 지문과 비교하세요.\n\n{endpoint}\n{fingerprint}\n\n이 서버를 신뢰하시겠습니까?\0").encode_utf16().collect();
-                let decision = MessageBoxW(
-                    hwnd,
-                    message.as_ptr(),
-                    w!("Harbor SSH"),
-                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                let accepted = message_dialog::confirm(
+                    GetAncestor(hwnd, GA_ROOT),
+                    "Harbor SSH",
+                    "이 SSH 서버를 신뢰할까요?",
+                    &format!("처음 접속하는 서버입니다. 서버 관리자에게 받은 지문과 비교하세요.\n\n{endpoint}\n{fingerprint}"),
                 );
-                let _ = reply.send(decision == IDYES);
+                let _ = reply.send(accepted);
             }
             Some(Event::Closed(reason)) => {
                 let view = pane_files(hwnd);
@@ -1332,7 +1330,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 s.borrow().as_ref().map(|st| {
                     let (row, col) = st.parser.screen().cursor_position();
                     POINT {
-                        x: i32::from(col) * st.cell_w,
+                        x: TERMINAL_LEFT_PAD + i32::from(col) * st.cell_w,
                         y: i32::from(row) * st.cell_h,
                     }
                 })
@@ -1561,12 +1559,12 @@ unsafe fn deliver_paste(hwnd: HWND, text: &str) {
         return;
     }
     if clean.contains('\n')
-        && MessageBoxW(
+        && !message_dialog::confirm(
             GetAncestor(hwnd, GA_ROOT),
-            w!("줄바꿈이 있는 텍스트입니다. 붙여넣으면 명령이 실행될 수 있습니다. 계속하시겠습니까?"),
-            w!("여러 줄 붙여넣기"),
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
-        ) != IDYES
+            "여러 줄 붙여넣기",
+            "여러 줄을 붙여넣을까요?",
+            "줄바꿈이 포함되어 있어 붙여넣으면 터미널에서 명령이 실행될 수 있습니다.",
+        )
     {
         return;
     }
@@ -1681,7 +1679,12 @@ mod tests {
                 st.cell_w
             });
             SendMessageW(hwnd, WM_LBUTTONDOWN, 1, 0);
-            SendMessageW(hwnd, WM_LBUTTONUP, 0, (width * 4) as isize);
+            SendMessageW(
+                hwnd,
+                WM_LBUTTONUP,
+                0,
+                (TERMINAL_LEFT_PAD + width * 4) as isize,
+            );
             with_state(hwnd, |s| {
                 s.borrow_mut().as_mut().unwrap().parser = terminal_responses::parser(4, 40, 0)
             });
@@ -1726,7 +1729,8 @@ mod tests {
                 assert_eq!(st.parser.screen().cursor_position(), (0, 7));
                 let display = GetDC(hwnd);
                 let dc = CreateCompatibleDC(display);
-                let bitmap = CreateCompatibleBitmap(display, 8 * st.cell_w, st.cell_h);
+                let bitmap =
+                    CreateCompatibleBitmap(display, TERMINAL_LEFT_PAD + 8 * st.cell_w, st.cell_h);
                 assert!(!dc.is_null() && !bitmap.is_null());
                 let old = SelectObject(dc, bitmap);
                 st.draw(dc);
@@ -1735,8 +1739,8 @@ mod tests {
                         .flat_map(|y| (0..2 * st.cell_w).map(move |x| GetPixel(dc, left + x, y)))
                         .collect::<Vec<_>>()
                 };
-                let first = pixels(0);
-                let second = pixels(2 * st.cell_w);
+                let first = pixels(TERMINAL_LEFT_PAD);
+                let second = pixels(TERMINAL_LEFT_PAD + 2 * st.cell_w);
                 assert!(
                     first.iter().any(|&p| p != 0 && p != u32::MAX),
                     "first Hangul glyph blank"
@@ -1771,7 +1775,10 @@ mod tests {
                 let st = state.as_ref().unwrap();
                 assert_eq!(
                     st.parser.screen().size(),
-                    ((320 / st.cell_h) as u16, (640 / st.cell_w) as u16)
+                    (
+                        (320 / st.cell_h) as u16,
+                        ((640 - TERMINAL_LEFT_PAD) / st.cell_w) as u16
+                    )
                 );
             });
             DestroyWindow(hwnd);

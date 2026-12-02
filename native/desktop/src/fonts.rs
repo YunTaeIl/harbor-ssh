@@ -175,10 +175,9 @@ impl Fonts {
     }
 
     #[inline]
-    pub fn for_cell(&self, cell: &Cell) -> HFONT {
-        let idx = (cell.bold() as usize)
-            | ((cell.italic() as usize) << 1)
-            | ((cell.underline() as usize) << 2);
+    pub fn for_cell(&self, cell: &Cell, bold: bool) -> HFONT {
+        let idx =
+            (bold as usize) | ((cell.italic() as usize) << 1) | ((cell.underline() as usize) << 2);
         self.handles[idx]
     }
 }
@@ -232,7 +231,8 @@ mod tests {
         let mut parser = vt100::Parser::new(1, 10, 0);
         parser.process(b"a\x1b[1;3;4mb");
         for (column, weight, italic, underline) in [(0, FW_NORMAL, 0, 0), (1, FW_BOLD, 1, 1)] {
-            let font = fonts.for_cell(parser.screen().cell(0, column).unwrap());
+            let cell = parser.screen().cell(0, column).unwrap();
+            let font = fonts.for_cell(cell, cell.bold());
             let mut lf: LOGFONTW = unsafe { zeroed() };
             let size = std::mem::size_of::<LOGFONTW>() as i32;
             assert_eq!(

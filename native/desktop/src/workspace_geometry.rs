@@ -1,4 +1,10 @@
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::{
+    Foundation::{HWND, RECT},
+    Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+    UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+    },
+};
 
 use super::workspace_model::{Bounds, Mode};
 use super::{MIN_HEIGHT, MIN_WIDTH};
@@ -25,6 +31,44 @@ pub fn restore_bounds(hwnd: HWND, bounds: Bounds) {
         bottom: bounds.y.saturating_add(bounds.height.max(MIN_HEIGHT)),
     };
     crate::placement::restore_screen_bounds(hwnd, rect, bounds.maximized);
+}
+
+pub(super) unsafe fn fit_default_window(
+    hwnd: HWND,
+    width: i32,
+    height: i32,
+    minimum_client_width: i32,
+) {
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut outer = RECT::default();
+    let mut client = RECT::default();
+    if GetMonitorInfoW(
+        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+        &mut monitor,
+    ) == 0
+        || GetWindowRect(hwnd, &mut outer) == 0
+        || GetClientRect(hwnd, &mut client) == 0
+    {
+        return;
+    }
+    let work = monitor.rcWork;
+    let border_width = (outer.right - outer.left - client.right).max(0);
+    let width = width
+        .max(minimum_client_width + border_width)
+        .min(work.right - work.left);
+    let height = height.min(work.bottom - work.top);
+    SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        outer.left.clamp(work.left, work.right - width),
+        outer.top.clamp(work.top, work.bottom - height),
+        width,
+        height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
 }
 
 fn axis(extent: i32, ratio: i32) -> (i32, i32) {

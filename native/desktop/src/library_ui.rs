@@ -1,3 +1,5 @@
+#[path = "library_drag.rs"]
+pub(crate) mod drag;
 #[path = "library_edit.rs"]
 mod edit;
 #[path = "library_form.rs"]
@@ -11,6 +13,7 @@ mod view;
 #[path = "library_win.rs"]
 pub(crate) mod win;
 
+use crate::drag_preview::{Preview, Source};
 use harbor_profile_store::HarborStore;
 use serde_json::Value;
 use std::{
@@ -40,14 +43,12 @@ const CONNECT: i32 = 4504;
 const NEW: i32 = 4505;
 const EDIT: i32 = 4506;
 const REMOVE: i32 = 4507;
-const MOVE: i32 = 4508;
 const IMPORT: i32 = 4509;
 const FOLDER_NEW: i32 = 4510;
 const FOLDER_EDIT: i32 = 4511;
 const FOLDER_REMOVE: i32 = 4512;
 const TITLE: i32 = 4513;
 const STATUS: i32 = 4514;
-const SCOPE: i32 = 4516;
 const COUNT: i32 = 4518;
 const CREATE_MENU: i32 = 4519;
 const TREE_LABEL: i32 = 4520;
@@ -69,6 +70,12 @@ struct ListPress {
     dragging: bool,
 }
 
+struct SessionDrag {
+    ids: Vec<String>,
+    preview: Option<Preview>,
+    target: Cell<HTREEITEM>,
+}
+
 struct Panel {
     hwnd: HWND,
     parent: HWND,
@@ -79,12 +86,12 @@ struct Panel {
     tree: RefCell<Tree>,
     scope: RefCell<String>,
     visible: RefCell<Vec<usize>>,
-    choices: RefCell<Vec<(String, String)>>,
     rebuilding: Cell<bool>,
     selection: RefCell<Option<String>>,
     login: RefCell<Option<(String, bool)>>,
-    drag: RefCell<Vec<String>>,
+    drag: RefCell<Option<SessionDrag>>,
     list_press: Cell<Option<ListPress>>,
+    tree_press: Cell<Option<(HTREEITEM, POINT)>>,
     tree_capture: Cell<bool>,
     tree_width: Cell<i32>,
     resize_tree: Cell<Option<i32>>,
@@ -96,6 +103,16 @@ thread_local! {
 
 fn lookup(window: HWND) -> Option<Rc<Panel>> {
     PANELS.with(|all| all.borrow().get(&(window as usize)).cloned())
+}
+
+pub(crate) unsafe fn active_drop_target(tree: HWND) -> HTREEITEM {
+    lookup(GetParent(tree)).map_or(0, |panel| {
+        panel
+            .drag
+            .borrow()
+            .as_ref()
+            .map_or(0, |drag| drag.target.get())
+    })
 }
 
 pub unsafe fn create(parent: HWND, store: Arc<HarborStore>) -> HWND {
@@ -167,12 +184,12 @@ unsafe fn create_panel(
         tree: Default::default(),
         scope: RefCell::new(if compact { "*" } else { RECENT_SCOPE }.into()),
         visible: Default::default(),
-        choices: Default::default(),
         rebuilding: Cell::new(true),
         selection: Default::default(),
         login: Default::default(),
         drag: Default::default(),
         list_press: Cell::new(None),
+        tree_press: Cell::new(None),
         tree_capture: Cell::new(false),
         tree_width: Cell::new(crate::services_preferences::library_tree_width()),
         resize_tree: Cell::new(None),
@@ -188,6 +205,16 @@ pub unsafe fn refresh(child: HWND) {
     if let Some(panel) = lookup(child) {
         panel.reload(None)
     }
+}
+
+pub(crate) unsafe fn connect_saved(child: HWND, id: String) {
+    if let Some(panel) = lookup(child) {
+        panel.connect(id);
+    }
+}
+
+pub(crate) fn session_address(profile: &Value) -> String {
+    view::address(profile)
 }
 pub unsafe fn take_selection(child: HWND) -> Option<String> {
     lookup(child)?.selection.take()
@@ -275,13 +302,6 @@ impl Panel {
         let cue = win::wide("이름, 호스트 또는 폴더");
         SendMessageW(search, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
         crate::theme::center_edit(search);
-        create(
-            SCOPE,
-            "COMBOBOX",
-            "",
-            WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
-            0,
-        );
         let tree = create(
             TREE,
             "SysTreeView32",
@@ -321,7 +341,6 @@ impl Panel {
         if self.compact {
             for id in [
                 TITLE,
-                SCOPE,
                 SEARCH_LABEL,
                 SEARCH,
                 COUNT,
@@ -338,50 +357,36 @@ impl Panel {
             MoveWindow(self.ctl(TREE), 6, 43, (w - 12).max(1), (h - 49).max(1), 1);
             return;
         }
-        let narrow = w < 625;
         let pad = PAD;
         let gap = DIVIDER_GAP;
         let inner = (w - pad * 2).max(40);
-        let left = if narrow {
-            0
-        } else {
-            self.shown_tree_width(w) + gap
-        };
+        let tree_width = self.shown_tree_width(w);
+        let left = tree_width + gap;
         let body_x = pad + left;
         let body_w = (inner - left).max(40);
         let place = |id, x, y, cx: i32, cy: i32| {
             MoveWindow(self.ctl(id), x, y, cx.max(1), cy.max(1), 1);
         };
-        let show = |id, visible| {
-            ShowWindow(self.ctl(id), if visible { SW_SHOW } else { SW_HIDE });
-        };
         place(TITLE, body_x, 23, (body_w - 120).max(1), 42);
         place(CREATE_MENU, w - pad - 112, 29, 112, 32);
         let y = 78;
-        show(SCOPE, narrow);
-        show(TREE, !narrow);
-        show(TREE_LABEL, !narrow);
-        if narrow {
-            place(SCOPE, pad, y, (inner / 3).clamp(75, 140), 180);
-        } else {
-            place(TREE_LABEL, pad + 6, y, left - gap - 6, 28);
-            place(TREE, pad, y + 38, left - gap, (h - y - 58).max(1));
-        }
-        let search_w = (body_w / 3).clamp(130, 300);
-        place(SEARCH_LABEL, w - pad - search_w - 38, y, 34, 29);
-        place(SEARCH, w - pad - search_w, y, search_w, 29);
-        let count_x = if narrow {
-            pad + (inner / 3).clamp(75, 140) + 8
-        } else {
-            body_x + 6
-        };
-        place(
-            COUNT,
-            count_x,
-            y,
-            (w - pad - search_w - count_x - 42).max(1),
-            28,
+        place(TREE_LABEL, pad + 6, y, tree_width - 6, 28);
+        place(TREE, pad, y + 38, tree_width, (h - y - 58).max(1));
+        let search_w = (body_w / 3).clamp(80, 300);
+        let search_label = w - pad - search_w - 38;
+        ShowWindow(
+            self.ctl(SEARCH_LABEL),
+            if body_w >= 250 { SW_SHOW } else { SW_HIDE },
         );
+        place(SEARCH_LABEL, search_label, y, 34, 29);
+        place(SEARCH, w - pad - search_w, y, search_w, 29);
+        let count_x = body_x + 6;
+        let count_right = if body_w >= 250 {
+            search_label
+        } else {
+            w - pad - search_w
+        };
+        place(COUNT, count_x, y, (count_right - count_x - 4).max(1), 28);
         let list_y = y + 38;
         let action_y = (h - 53).max(list_y + 55);
         place(
@@ -398,7 +403,7 @@ impl Panel {
     }
 
     fn shown_tree_width(&self, width: i32) -> i32 {
-        self.tree_width.get().min((width - 440).clamp(155, 540))
+        self.tree_width.get().min((width - 440).clamp(125, 540))
     }
 
     unsafe fn divider(&self) -> Option<RECT> {
@@ -426,6 +431,9 @@ impl Panel {
     }
 
     unsafe fn reload(&self, preferred: Option<&str>) {
+        if self.drag.borrow().is_some() {
+            self.finish_drag(None);
+        }
         let saved = self.retain_selection(preferred);
         let catalog = match self.store.library() {
             Ok(v) => Rc::new(Catalog::new(v)),
@@ -446,21 +454,6 @@ impl Panel {
         self.tree
             .borrow_mut()
             .rebuild(self.ctl(TREE), &catalog, &self.scope(), self.compact);
-        let mut choices = catalog.choices(None);
-        if let Some(root) = choices.iter_mut().find(|(id, _)| id.is_empty()) {
-            root.1 = "미분류".into();
-        }
-        choices.insert(0, ("*".into(), "모든 세션".into()));
-        choices.insert(0, (RECENT_SCOPE.into(), "최근 연결".into()));
-        let combo = self.ctl(SCOPE);
-        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-        for (i, (id, label)) in choices.iter().enumerate() {
-            SendMessageW(combo, CB_ADDSTRING, 0, win::wide(label).as_ptr() as isize);
-            if id == &self.scope() {
-                SendMessageW(combo, CB_SETCURSEL, i, 0);
-            }
-        }
-        self.choices.replace(choices);
         self.rebuilding.set(false);
         self.filter_to(saved);
     }
@@ -692,14 +685,6 @@ impl Panel {
         let profile = selected.and_then(|id| model.session(id));
         let owner = GetAncestor(self.hwnd, GA_ROOT);
         let dest = self.destination();
-        let confirm = |title: &str, question: String| {
-            MessageBoxW(
-                owner,
-                win::wide(&question).as_ptr(),
-                win::wide(title).as_ptr(),
-                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-            ) == IDYES
-        };
         match id {
             OPEN_LIBRARY if self.compact => {
                 SendMessageW(
@@ -734,23 +719,20 @@ impl Panel {
             }
             REMOVE => {
                 if let Some(p) = profile {
-                    if confirm(
+                    if crate::message_dialog::confirm(
+                        owner,
                         "세션 삭제",
-                        format!(
+                        &format!(
                             "보관함에서 ‘{}’ 세션을 삭제할까요?",
                             p["name"].as_str().unwrap_or("")
                         ),
+                        "",
                     ) {
                         match self.store.remove_profile(p["id"].as_str().unwrap_or("")) {
                             Ok(()) => self.after_write(None),
                             Err(e) => self.status(&e.to_string()),
                         }
                     }
-                }
-            }
-            MOVE => {
-                if !ids.is_empty() && edit::move_to(owner, &self.store, &model, &ids) {
-                    self.after_write(None);
                 }
             }
             FOLDER_NEW | FOLDER_EDIT => {
@@ -766,12 +748,11 @@ impl Panel {
             }
             FOLDER_REMOVE => {
                 if let Some(f) = model.folder(&dest) {
-                    if confirm(
+                    if crate::message_dialog::confirm(
+                        owner,
                         "폴더 삭제",
-                        format!(
-                            "‘{}’ 폴더를 삭제하고 안의 세션과 하위 폴더를 한 단계 위로 옮길까요?",
-                            f["name"].as_str().unwrap_or("")
-                        ),
+                        &format!("‘{}’ 폴더를 삭제할까요?", f["name"].as_str().unwrap_or("")),
+                        "이 폴더에 있는 모든 하위 폴더와 저장된 세션도 함께 삭제됩니다.",
                     ) {
                         match self.store.remove_folder(&dest) {
                             Ok(()) => {
@@ -827,12 +808,9 @@ impl Panel {
                 format!("{count}개 연결")
             };
             add(CONNECT, &connect);
-            separator();
             if count == 1 {
+                separator();
                 add(EDIT, "세션 편집");
-            }
-            add(MOVE, "폴더로 이동…");
-            if count == 1 {
                 add(REMOVE, "세션 삭제…");
             }
         }
@@ -877,9 +855,20 @@ impl Panel {
             return None;
         }
         let row = (hit & 0xffff) as usize;
+        (PtInRect(&self.list_row_bounds(row)?, point) != 0).then_some(row)
+    }
+
+    unsafe fn list_row_bounds(&self, row: usize) -> Option<RECT> {
+        let list = self.ctl(SESSIONS);
         let mut item = RECT::default();
-        let result = SendMessageW(list, LB_GETITEMRECT, row, &mut item as *mut RECT as isize);
-        (result >= 0 && PtInRect(&item, point) != 0).then_some(row)
+        if SendMessageW(list, LB_GETITEMRECT, row, &mut item as *mut RECT as isize) < 0 {
+            return None;
+        }
+        let (name, secondary) = self.row_labels(row)?;
+        let dc = GetDC(list);
+        let bounds = row_bounds(dc, item, &name, &secondary);
+        ReleaseDC(list, dc);
+        Some(bounds)
     }
 
     unsafe fn context_menu(&self, source: HWND, mut point: POINT) {
@@ -929,6 +918,8 @@ impl Panel {
                 SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CARET as usize, 0)
             } else {
                 self.tree_hit(point)
+                    .filter(|hit| hit.flags & TVHT_ONITEM != 0)
+                    .map_or(0, |hit| hit.hItem)
             };
             let node = self.tree.borrow().by_handle(item);
             if node.is_some() {
@@ -947,70 +938,120 @@ impl Panel {
         self.menu(point, count, count == 0);
     }
 
-    unsafe fn select_scope(&self, scope: String, preferred: Option<&str>, update_tree: bool) {
-        self.scope.replace(scope.clone());
-        self.rebuilding.set(true);
-        if update_tree {
-            self.tree.borrow().select_scope(self.ctl(TREE), &scope);
-        }
-        if let Some(n) = self
-            .choices
-            .borrow()
-            .iter()
-            .position(|(id, _)| id == &scope)
-        {
-            SendMessageW(self.ctl(SCOPE), CB_SETCURSEL, n, 0);
-        }
-        self.rebuilding.set(false);
+    unsafe fn select_scope(&self, scope: String, preferred: Option<&str>) {
+        self.scope.replace(scope);
         self.filter(preferred);
     }
 
-    unsafe fn tree_hit(&self, mut pt: POINT) -> isize {
+    unsafe fn tree_hit(&self, mut pt: POINT) -> Option<TVHITTESTINFO> {
         let tree = self.ctl(TREE);
         if IsWindowVisible(tree) == 0 {
-            return 0;
+            return None;
         }
         ScreenToClient(tree, &mut pt);
         let mut hit = TVHITTESTINFO {
             pt,
             ..Default::default()
         };
-        SendMessageW(tree, TVM_HITTEST, 0, ptr::addr_of_mut!(hit) as isize)
+        SendMessageW(tree, TVM_HITTEST, 0, ptr::addr_of_mut!(hit) as isize);
+        (hit.hItem != 0).then_some(hit)
     }
 
-    unsafe fn drop_target(&self, pt: POINT, highlight: bool) -> Option<String> {
-        let tree = self.ctl(TREE);
-        let item = self.tree_hit(pt);
-        let folder = match self.tree.borrow().by_handle(item) {
-            Some(Node::All) => Some(String::new()),
-            Some(Node::Folder(id)) => Some(id),
-            _ => None,
-        };
-        if highlight {
-            SendMessageW(
-                tree,
-                TVM_SELECTITEM,
-                TVGN_DROPHILITE as usize,
-                if folder.is_some() { item } else { 0 },
-            );
+    unsafe fn drop_target(&self, pt: POINT) -> Option<(isize, String)> {
+        let tree = self.tree.borrow();
+        let mut item = self.tree_hit(pt)?.hItem;
+        if matches!(tree.by_handle(item), Some(Node::Profile(_))) {
+            item = drag::parent(self.ctl(TREE), item);
         }
-        folder
+        match tree.by_handle(item) {
+            Some(Node::All) => Some((item, String::new())),
+            Some(Node::Folder(id)) => Some((item, id)),
+            _ => None,
+        }
     }
+
+    unsafe fn begin_drag(
+        &self,
+        ids: Vec<String>,
+        primary: &str,
+        source: Option<Source>,
+        point: POINT,
+    ) {
+        let catalog = self.model();
+        let preview = source.and_then(|source| {
+            let mut labels: Vec<_> = ids
+                .iter()
+                .filter(|id| id.as_str() != primary)
+                .filter_map(|id| catalog.session(id)?.get("name")?.as_str())
+                .take(2)
+                .map(win::wide)
+                .collect();
+            let extra = ids.len().saturating_sub(1 + labels.len());
+            if extra > 0 {
+                labels.push(win::wide(&format!("외 {extra}개 세션")));
+            }
+            Preview::new(GetAncestor(self.hwnd, GA_ROOT), source, point, &labels)
+        });
+        self.drag.replace(Some(SessionDrag {
+            ids,
+            preview,
+            target: Cell::new(0),
+        }));
+        self.update_drag(point);
+    }
+
+    unsafe fn update_drag(&self, pt: POINT) {
+        let item = self.drop_target(pt).map_or(0, |(item, _)| item);
+        let previous = {
+            let state = self.drag.borrow();
+            let Some(drag) = state.as_ref() else { return };
+            if let Some(preview) = &drag.preview {
+                preview.follow(pt);
+            }
+            drag.target.replace(item)
+        };
+        if previous != item {
+            drag::redraw_targets(self.ctl(TREE), previous, item);
+        }
+        let cursor = if item != 0 { IDC_SIZEALL } else { IDC_NO };
+        SetCursor(LoadCursorW(ptr::null_mut(), cursor));
+    }
+
     unsafe fn finish_drag(&self, pt: Option<POINT>) {
-        let ids = self.drag.take();
+        let active = self.drag.take();
         self.tree_capture.set(false);
+        self.tree_press.set(None);
         self.list_press.set(None);
         let capture = GetCapture();
         if capture == self.hwnd || capture == self.ctl(SESSIONS) {
             ReleaseCapture();
         }
-        SendMessageW(self.ctl(TREE), TVM_SELECTITEM, TVGN_DROPHILITE as usize, 0);
-        if ids.is_empty() {
+        let Some(SessionDrag {
+            ids,
+            preview,
+            target,
+        }) = active
+        else {
             return;
+        };
+        drop(preview);
+        let tree = self.ctl(TREE);
+        if target.get() != 0 {
+            drag::redraw_targets(tree, target.get(), 0);
         }
-        if let Some(dest) = pt.and_then(|point| self.drop_target(point, false)) {
+        SetCursor(LoadCursorW(ptr::null_mut(), IDC_ARROW));
+        if let Some((item, dest)) = pt.and_then(|point| self.drop_target(point)) {
+            let catalog = self.model();
+            if ids.iter().all(|id| {
+                catalog
+                    .session(id)
+                    .is_some_and(|profile| profile["folderId"].as_str().unwrap_or_default() == dest)
+            }) {
+                return;
+            }
             match self.store.move_profiles(&ids, &dest) {
                 Ok(()) => {
+                    SendMessageW(tree, TVM_EXPAND, TVE_EXPAND as usize, item);
                     win::set_text(self.ctl(SEARCH), "");
                     self.scope.replace(dest);
                     self.after_write(None);
@@ -1022,28 +1063,59 @@ impl Panel {
             }
         }
     }
-    unsafe fn draw(&self, draw: &DRAWITEMSTRUCT) {
-        let Some(&row) = self.visible.borrow().get(draw.itemID as usize) else {
-            crate::theme::row_background(draw.hDC, &draw.rcItem, false);
-            return;
-        };
+    fn row_labels(&self, row: usize) -> Option<(Vec<u16>, Vec<u16>)> {
+        let index = *self.visible.borrow().get(row)?;
         let model = self.model();
-        let Some(profile) = model.sessions.get(row) else {
-            return;
-        };
+        let profile = model.sessions.get(index)?;
         let mut secondary = view::address(profile);
         let path = model.folder_path(profile["folderId"].as_str().unwrap_or(""));
         if !path.is_empty() {
             secondary.push_str("  ·  ");
             secondary.push_str(path);
         }
-        draw_session_row(draw, profile["name"].as_str().unwrap_or(""), &secondary);
+        Some((
+            win::wide(profile["name"].as_str().unwrap_or("")),
+            win::wide(&secondary),
+        ))
+    }
+
+    unsafe fn draw(&self, draw: &DRAWITEMSTRUCT) {
+        if let Some((name, secondary)) = self.row_labels(draw.itemID as usize) {
+            draw_session_row(draw, &name, &secondary);
+        } else {
+            crate::theme::row_background(draw.hDC, &draw.rcItem, false);
+        }
     }
 }
 
-unsafe fn draw_session_row(draw: &DRAWITEMSTRUCT, name: &str, secondary: &str) {
+unsafe fn row_bounds(dc: HDC, row: RECT, name: &[u16], secondary: &[u16]) -> RECT {
+    let previous = SelectObject(dc, crate::fonts::library_font(false));
+    let mut title_width = SIZE::default();
+    GetTextExtentPoint32W(dc, name.as_ptr(), (name.len() - 1) as i32, &mut title_width);
+    SelectObject(dc, crate::fonts::ui_font());
+    let mut detail_width = SIZE::default();
+    GetTextExtentPoint32W(
+        dc,
+        secondary.as_ptr(),
+        (secondary.len() - 1) as i32,
+        &mut detail_width,
+    );
+    SelectObject(dc, previous);
+    RECT {
+        left: row.left + 5,
+        top: row.top + 4,
+        right: (row.left + 50 + title_width.cx.max(detail_width.cx)).min(row.right - 5),
+        bottom: row.bottom - 5,
+    }
+}
+
+unsafe fn draw_session_row(draw: &DRAWITEMSTRUCT, name: &[u16], secondary: &[u16]) {
     let chosen = draw.itemState & ODS_SELECTED != 0;
-    let fg = crate::theme::row_background(draw.hDC, &draw.rcItem, chosen);
+    let bounds = row_bounds(draw.hDC, draw.rcItem, name, secondary);
+    let mut fg = crate::theme::row_background(draw.hDC, &draw.rcItem, false);
+    if chosen {
+        fg = crate::theme::row_background(draw.hDC, &bounds, true);
+    }
     let mode = SetBkMode(draw.hDC, TRANSPARENT as i32);
     let prev = SetTextColor(draw.hDC, fg);
     let mut line = draw.rcItem;
@@ -1053,55 +1125,55 @@ unsafe fn draw_session_row(draw: &DRAWITEMSTRUCT, name: &str, secondary: &str) {
     } else {
         fg
     };
-    for offset in [-6, 1] {
-        let rack = RECT {
-            left: line.left + 13,
-            right: line.left + 27,
-            top: mid + offset,
-            bottom: mid + offset + 5,
-        };
-        icon_line(draw.hDC, &rack, icon_color, chosen);
-    }
+    draw_session_icon(draw.hDC, line.left + 13, mid, icon_color, chosen);
     let separator = RECT {
         top: line.bottom - 1,
         ..line
     };
-    if !chosen {
-        FillRect(
-            draw.hDC,
-            &separator,
-            if crate::theme::enabled() {
-                crate::theme::brush(crate::theme::LINE)
-            } else {
-                GetSysColorBrush(COLOR_3DSHADOW)
-            },
-        );
-    }
+    FillRect(
+        draw.hDC,
+        &separator,
+        if crate::theme::enabled() {
+            crate::theme::brush(crate::theme::LINE)
+        } else {
+            GetSysColorBrush(COLOR_3DSHADOW)
+        },
+    );
     line.left += 40;
     line.right -= 12;
     line.top += 5;
     line.bottom = mid + 3;
     let style = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
     let font = SelectObject(draw.hDC, crate::fonts::library_font(false));
-    DrawTextW(draw.hDC, win::wide(name).as_ptr(), -1, &mut line, style);
+    DrawTextW(draw.hDC, name.as_ptr(), -1, &mut line, style);
     SelectObject(draw.hDC, crate::fonts::ui_font());
     line.top = line.bottom;
     line.bottom = draw.rcItem.bottom - 7;
     if crate::theme::enabled() && !chosen {
         SetTextColor(draw.hDC, crate::theme::MUTED);
     }
-    DrawTextW(
-        draw.hDC,
-        win::wide(secondary).as_ptr(),
-        -1,
-        &mut line,
-        style,
-    );
+    DrawTextW(draw.hDC, secondary.as_ptr(), -1, &mut line, style);
     SetTextColor(draw.hDC, prev);
     SetBkMode(draw.hDC, mode);
     SelectObject(draw.hDC, font);
-    if draw.itemState & ODS_FOCUS != 0 {
-        crate::theme::row_focus(draw.hDC, &draw.rcItem);
+    if !chosen && draw.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
+        if crate::theme::enabled() {
+            FrameRect(draw.hDC, &bounds, crate::theme::brush(crate::theme::LINE));
+        } else {
+            DrawFocusRect(draw.hDC, &bounds);
+        }
+    }
+}
+
+pub(crate) unsafe fn draw_session_icon(dc: HDC, x: i32, mid: i32, color: COLORREF, selected: bool) {
+    for offset in [-6, 1] {
+        let rack = RECT {
+            left: x,
+            right: x + 14,
+            top: mid + offset,
+            bottom: mid + offset + 5,
+        };
+        icon_line(dc, &rack, color, selected);
     }
 }
 
@@ -1165,6 +1237,13 @@ unsafe extern "system" fn list_gesture(
                     dragging: false,
                 }));
                 SetCapture(list);
+            }
+            return 0;
+        }
+        WM_LBUTTONDBLCLK => {
+            let mut point = unpack_point(lp);
+            ClientToScreen(list, &mut point);
+            if panel.row_at(point).is_none() {
                 return 0;
             }
         }
@@ -1178,17 +1257,19 @@ unsafe extern "system" fn list_gesture(
                         || (point.y - press.start.y).abs() >= GetSystemMetrics(SM_CYDRAG))
                 {
                     press.dragging = true;
-                    panel.drag.replace(panel.selected());
                     panel.list_press.set(Some(press));
-                }
-                if press.dragging {
-                    let target = panel.drop_target(point, true);
-                    let cursor = if target.is_some() {
-                        IDC_SIZEALL
-                    } else {
-                        IDC_NO
+                    let Some(id) = panel.session_at(press.row) else {
+                        panel.finish_drag(None);
+                        return 0;
                     };
-                    SetCursor(LoadCursorW(ptr::null_mut(), cursor));
+                    let source = panel.list_row_bounds(press.row).map(|bounds| Source {
+                        window: list,
+                        bounds,
+                        pressed: press.start,
+                    });
+                    panel.begin_drag(panel.selected(), &id, source, point);
+                } else if press.dragging {
+                    panel.update_drag(point);
                 }
                 return 0;
             }
@@ -1212,7 +1293,7 @@ unsafe extern "system" fn list_gesture(
             panel.context_menu(list, point);
             return 0;
         }
-        WM_CAPTURECHANGED if panel.list_press.get().is_some() => {
+        WM_CAPTURECHANGED | WM_CANCELMODE if panel.list_press.get().is_some() => {
             panel.finish_drag(None);
         }
         _ => {}
@@ -1231,14 +1312,32 @@ unsafe extern "system" fn tree_gesture(
     if msg == WM_NCDESTROY {
         RemoveWindowSubclass(tree, Some(tree_gesture), 0);
     }
-    if msg == WM_LBUTTONDBLCLK {
+    if matches!(
+        msg,
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_CANCELMODE
+    ) {
         if let Some(panel) = lookup(GetParent(tree)) {
+            if matches!(msg, WM_LBUTTONUP | WM_CANCELMODE) {
+                panel.tree_press.set(None);
+                return DefSubclassProc(tree, msg, wp, lp);
+            }
+            panel.tree_press.set(None);
             let mut point = unpack_point(lp);
             ClientToScreen(tree, &mut point);
-            let node = panel.tree.borrow().by_handle(panel.tree_hit(point));
-            if let Some(Node::Profile(id)) = node {
-                panel.connect(id);
+            let Some(hit) = panel.tree_hit(point) else {
                 return 0;
+            };
+            if hit.flags & (TVHT_ONITEM | TVHT_ONITEMBUTTON) == 0 {
+                return 0;
+            }
+            if msg == WM_LBUTTONDBLCLK {
+                let node = panel.tree.borrow().by_handle(hit.hItem);
+                if let Some(Node::Profile(id)) = node {
+                    panel.connect(id);
+                    return 0;
+                }
+            } else {
+                panel.tree_press.set(Some((hit.hItem, point)));
             }
         }
     }
@@ -1282,15 +1381,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let notify = (wp >> 16) & 0xffff;
             match (id, notify as u32) {
                 (SEARCH, EN_CHANGE) => panel.filter(None),
-                (SCOPE, CBN_SELCHANGE) => {
-                    let i = SendMessageW(panel.ctl(SCOPE), CB_GETCURSEL, 0, 0);
-                    let dest = usize::try_from(i)
-                        .ok()
-                        .and_then(|i| panel.choices.borrow().get(i).map(|x| x.0.clone()));
-                    if let Some(id) = dest {
-                        panel.select_scope(id, None, true);
-                    }
-                }
                 (SESSIONS, LBN_DBLCLK) => panel.action(CONNECT),
                 (SESSIONS, LBN_SELCHANGE) => panel.update_selection(),
                 (_, n) if n == BN_CLICKED => panel.action(id),
@@ -1304,16 +1394,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     TVN_SELCHANGEDW => {
                         let selected = panel.tree.borrow().selected(panel.ctl(TREE));
                         match selected {
-                            Some(Node::Recent) => {
-                                panel.select_scope(RECENT_SCOPE.into(), None, false)
-                            }
-                            Some(Node::All) => panel.select_scope("*".into(), None, false),
-                            Some(Node::Folder(id)) => panel.select_scope(id, None, false),
+                            Some(Node::Recent) => panel.select_scope(RECENT_SCOPE.into(), None),
+                            Some(Node::All) => panel.select_scope("*".into(), None),
+                            Some(Node::Folder(id)) => panel.select_scope(id, None),
                             Some(Node::Profile(id)) => {
                                 if let Some(p) = panel.model().session(&id) {
                                     let folder = p["folderId"].as_str().unwrap_or("").to_owned();
                                     win::set_text(panel.ctl(SEARCH), "");
-                                    panel.select_scope(folder, Some(&id), false);
+                                    panel.select_scope(folder, Some(&id));
                                 }
                             }
                             None => {}
@@ -1327,14 +1415,38 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         }
                     }
                     TVN_BEGINDRAGW => {
-                        let item = (*(lp as *const NMTREEVIEWW)).itemNew.hItem;
-                        if let Some(Node::Profile(id)) = panel.tree.borrow().by_handle(item) {
+                        let notification = &*(lp as *const NMTREEVIEWW);
+                        let item = notification.itemNew.hItem;
+                        let tree = hdr.hwndFrom;
+                        let node = panel.tree.borrow().by_handle(item);
+                        if let Some(Node::Profile(id)) = node {
                             let ids = panel.selected();
-                            panel
-                                .drag
-                                .replace(if ids.contains(&id) { ids } else { vec![id] });
+                            let mut reported = notification.ptDrag;
+                            ClientToScreen(tree, &mut reported);
+                            let pressed = panel
+                                .tree_press
+                                .take()
+                                .filter(|&(handle, _)| handle == item)
+                                .map_or(reported, |(_, point)| point);
+                            let mut point = reported;
+                            GetCursorPos(&mut point);
+                            let source = drag::item_rect(tree, item, true).map(|rect| Source {
+                                window: tree,
+                                bounds: RECT {
+                                    left: (rect.left - 23).max(0),
+                                    right: rect.right + 3,
+                                    ..rect
+                                },
+                                pressed,
+                            });
                             panel.tree_capture.set(true);
                             SetCapture(hwnd);
+                            let ids = if ids.contains(&id) {
+                                ids
+                            } else {
+                                vec![id.clone()]
+                            };
+                            panel.begin_drag(ids, &id, source, point);
                         }
                     }
                     _ => {}
@@ -1389,16 +1501,21 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             panel.finish_resize()
         }
         WM_MOUSEMOVE if panel.tree_capture.get() => {
-            let mut pt = POINT::default();
-            GetCursorPos(&mut pt);
-            panel.drop_target(pt, true);
+            let mut point = unpack_point(lp);
+            ClientToScreen(hwnd, &mut point);
+            panel.update_drag(point);
         }
         WM_LBUTTONUP if panel.tree_capture.get() => {
-            let mut pt = POINT::default();
-            GetCursorPos(&mut pt);
-            panel.finish_drag(Some(pt));
+            let mut point = unpack_point(lp);
+            ClientToScreen(hwnd, &mut point);
+            panel.finish_drag(Some(point));
         }
-        WM_CAPTURECHANGED if panel.tree_capture.get() => panel.finish_drag(None),
+        WM_CAPTURECHANGED | WM_CANCELMODE if panel.tree_capture.get() => panel.finish_drag(None),
+        WM_SHOWWINDOW
+            if wp == 0 && (panel.tree_capture.get() || panel.list_press.get().is_some()) =>
+        {
+            panel.finish_drag(None)
+        }
         WM_DRAWITEM if wp == SESSIONS as usize && lp != 0 => {
             panel.draw(&*(lp as *const DRAWITEMSTRUCT));
             return 1;
@@ -1421,7 +1538,7 @@ pub unsafe fn translate(msg: &MSG) -> bool {
     };
     if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
         let key = msg.wParam as u16;
-        if key == VK_ESCAPE && (p.list_press.get().is_some() || !p.drag.borrow().is_empty()) {
+        if key == VK_ESCAPE && (p.list_press.get().is_some() || p.drag.borrow().is_some()) {
             p.finish_drag(None);
             return true;
         }

@@ -130,17 +130,16 @@ unsafe fn refresh_host_key(dlg: HWND, key: &HostKey<'_>) {
 
 unsafe fn delete_host_key(dlg: HWND, key: &HostKey<'_>) {
     let fingerprint = win::text(get_ctl(dlg, KEY_TEXT));
-    let question = format!(
-        "{}\n{}\n\n이 주소를 사용하는 모든 세션의 저장된 지문을 삭제할까요? 다음 연결에서 새 지문을 확인합니다.",
+    let detail = format!(
+        "이 주소를 사용하는 모든 세션에 적용됩니다. 다음 연결에서 새 지문을 확인합니다.\n\n{}\n{}",
         key.address, fingerprint
     );
-    if MessageBoxW(
+    if crate::message_dialog::confirm(
         dlg,
-        wide(&question).as_ptr(),
-        wide("저장된 서버 키 삭제").as_ptr(),
-        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-    ) == IDYES
-    {
+        "저장된 서버 키 삭제",
+        "저장된 서버 지문을 삭제할까요?",
+        &detail,
+    ) {
         match key.store.forget_host_key(&key.endpoint, &fingerprint) {
             Ok(()) => set_status(dlg, "저장된 서버 키를 삭제했습니다."),
             Err(error) => set_status(dlg, &format!("서버 키 삭제 실패: {error}")),

@@ -268,6 +268,7 @@ pub unsafe fn dispatch(owner: HWND) {
                         crate::connection::store()?
                             .edit_preset(id, name, description)
                             .map_err(|error| error.to_string())?;
+                        super::recent_changed();
                         Ok(id.clone())
                     },
                 );
@@ -291,6 +292,9 @@ pub unsafe fn dispatch(owner: HWND) {
         Action::DeletePreset(index) => match targets.get(index) {
             Some(Target::Preset { id, .. }) => {
                 let result = workspace_presets::delete(id);
+                if result.is_ok() {
+                    super::recent_changed();
+                }
                 show(owner, Kind::Presets);
                 result
             }

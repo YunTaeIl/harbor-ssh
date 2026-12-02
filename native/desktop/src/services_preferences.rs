@@ -15,6 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 const MAX_JSON_BYTES: u64 = 64 * 1024;
 const FILE_NAME: &str = "download-directory.json";
 const RECENT_FILE: &str = "recent-sessions.json";
+const RECENT_PRESETS_FILE: &str = "recent-presets.json";
 const LIBRARY_WIDTH_FILE: &str = "library-tree-width.json";
 const LOCAL_SHELL_FILE: &str = "local-shell.json";
 const TERMINAL_CONTRAST_FILE: &str = "terminal-contrast.json";
@@ -36,8 +37,16 @@ pub fn save_download_folder(path: &Path) -> Result<(), String> {
 }
 
 pub fn recent_sessions() -> Vec<String> {
+    recent(RECENT_FILE)
+}
+
+pub fn recent_presets() -> Vec<String> {
+    recent(RECENT_PRESETS_FILE)
+}
+
+fn recent(file: &str) -> Vec<String> {
     app_dir()
-        .and_then(|dir| read_preference(&dir, RECENT_FILE))
+        .and_then(|dir| read_preference(&dir, file))
         .and_then(|value| value.as_array().cloned())
         .into_iter()
         .flatten()
@@ -48,15 +57,35 @@ pub fn recent_sessions() -> Vec<String> {
 }
 
 pub fn remember_session(id: &str) {
+    remember(RECENT_FILE, id);
+}
+
+pub fn remember_preset(id: &str) {
+    remember(RECENT_PRESETS_FILE, id);
+}
+
+fn remember(file: &str, id: &str) {
     let Some(dir) = app_dir() else { return };
-    let mut recent = recent_sessions();
+    let mut recent = recent(file);
     if recent.first().is_some_and(|first| first == id) {
         return;
     }
     recent.retain(|previous| previous != id);
     recent.insert(0, id.to_owned());
     recent.truncate(RECENT_LIMIT);
-    let _ = write_preference(&dir, RECENT_FILE, &serde_json::json!(recent));
+    let _ = write_preference(&dir, file, &serde_json::json!(recent));
+}
+
+pub fn forget_recent(id: &str, preset: bool) -> Result<(), String> {
+    let dir = app_dir().ok_or("최근 기록을 저장할 위치를 찾을 수 없습니다.")?;
+    let file = if preset {
+        RECENT_PRESETS_FILE
+    } else {
+        RECENT_FILE
+    };
+    let mut items = recent(file);
+    items.retain(|item| item != id);
+    write_preference(&dir, file, &serde_json::json!(items))
 }
 
 pub fn library_tree_width() -> i32 {

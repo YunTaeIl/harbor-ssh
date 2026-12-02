@@ -1,5 +1,5 @@
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 use super::{new_id, HarborStore};
@@ -199,54 +199,37 @@ impl HarborStore {
 
     pub fn remove_folder(&self, id: &str) -> io::Result<()> {
         self.update(|data| {
-            as_obj(data);
+            if id.is_empty() {
+                return Err(err("folder not found"));
+            }
             let folders = data
                 .get_mut("folders")
-                .and_then(|v| v.as_array_mut())
+                .and_then(Value::as_array_mut)
                 .ok_or_else(|| err("folder not found"))?;
-            let idx = folder_index(folders, id).ok_or_else(|| err("folder not found"))?;
-            let parent = get_str(&folders[idx], "parentId").unwrap_or("").to_string();
-            let mut siblings: HashSet<String> = HashSet::new();
-            for f in folders.iter() {
-                if get_str(f, "id") == Some(id) {
-                    continue;
-                }
-                if get_str(f, "parentId").unwrap_or("") == parent {
-                    if let Some(n) = get_str(f, "name") {
-                        siblings.insert(n.to_lowercase());
-                    }
-                }
+            if folder_index(folders, id).is_none() {
+                return Err(err("folder not found"));
             }
-            let mut conflict = false;
-            for f in folders.iter() {
-                if get_str(f, "parentId") == Some(id) {
-                    if let Some(n) = get_str(f, "name") {
-                        if siblings.contains(&n.to_lowercase()) {
-                            conflict = true;
-                            break;
-                        }
-                    }
+            let mut children = HashMap::<&str, Vec<&str>>::new();
+            for folder in folders.iter() {
+                if let (Some(parent), Some(child)) = (
+                    get_str(folder, "parentId"),
+                    get_str(folder, "id").filter(|id| !id.is_empty()),
+                ) {
+                    children.entry(parent).or_default().push(child);
                 }
             }
-            if conflict {
-                return Err(err("child folder name conflicts with sibling"));
-            }
-            for f in folders.iter_mut() {
-                if get_str(f, "parentId") == Some(id) {
-                    if let Some(o) = f.as_object_mut() {
-                        o.insert("parentId".into(), json!(parent));
-                    }
+            let mut removed = HashSet::new();
+            let mut pending = vec![id];
+            while let Some(folder) = pending.pop() {
+                if removed.insert(folder.to_owned()) {
+                    pending.extend(children.get(folder).into_iter().flatten().copied());
                 }
             }
-            folders.remove(idx);
+            let in_removed_folder =
+                |entry: &Value, field| get_str(entry, field).is_some_and(|id| removed.contains(id));
+            folders.retain(|folder| !in_removed_folder(folder, "id"));
             if let Some(sessions) = data.get_mut("sessions").and_then(|v| v.as_array_mut()) {
-                for p in sessions.iter_mut() {
-                    if get_str(p, "folderId") == Some(id) {
-                        if let Some(o) = p.as_object_mut() {
-                            o.insert("folderId".into(), json!(parent));
-                        }
-                    }
-                }
+                sessions.retain(|session| !in_removed_folder(session, "folderId"));
             }
             Ok(())
         })

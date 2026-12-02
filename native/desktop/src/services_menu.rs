@@ -143,22 +143,21 @@ pub(super) unsafe fn delete(p: &Rc<Panel>, entries: Vec<RemoteEntry>) {
     if count > names.len() {
         names.push(format!("외 {}개", count - names.len()));
     }
-    let detail = if entries.iter().any(|entry| entry.dir) {
-        "\n선택한 폴더의 하위 항목도 삭제됩니다."
-    } else {
-        ""
-    };
-    let confirmation = format!(
-        "선택한 원격 항목 {count}개를 삭제할까요?{detail}\n\n{}",
-        names.join("\n")
-    );
-    if MessageBoxW(
+    if entries.iter().any(|entry| entry.dir) {
+        names.splice(
+            0..0,
+            [
+                "선택한 폴더의 하위 항목도 삭제됩니다.".into(),
+                String::new(),
+            ],
+        );
+    }
+    if crate::message_dialog::confirm(
         GetAncestor(p.hwnd, GA_ROOT),
-        wide(&confirmation).as_ptr(),
-        wide("원격 항목 삭제").as_ptr(),
-        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-    ) == IDYES
-        && alive(p)
+        "원격 항목 삭제",
+        &format!("선택한 원격 항목 {count}개를 삭제할까요?"),
+        &names.join("\n"),
+    ) && alive(p)
     {
         let entries = entries
             .into_iter()

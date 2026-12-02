@@ -335,47 +335,6 @@ pub(super) unsafe fn folder(
     }
 }
 
-pub(super) unsafe fn move_to(
-    owner: HWND,
-    store: &HarborStore,
-    model: &Catalog,
-    ids: &[String],
-) -> bool {
-    let mut dests = model.choices(None);
-    if dests.is_empty() {
-        dests.push((String::new(), "루트".into()));
-    }
-    let cur = ids
-        .first()
-        .and_then(|id| model.session(id))
-        .map(|profile| sval(profile, "folderId"))
-        .unwrap_or_default();
-    let fields = vec![Field {
-        id: F_PARENT,
-        label: "대상 폴더".into(),
-        kind: Kind::Choice(dests),
-        value: cur,
-    }];
-
-    let mut done = false;
-    let ok = show(
-        owner,
-        "세션 이동",
-        fields,
-        "이동",
-        None,
-        &mut |_alt, values| {
-            let dest = values.get(&F_PARENT).cloned().unwrap_or_default();
-            store
-                .move_profiles(ids, &dest)
-                .map_err(|e| format!("이동 실패: {e}"))?;
-            done = true;
-            Ok(())
-        },
-    );
-    ok && done
-}
-
 pub(super) unsafe fn credential(owner: HWND, profile: &Value) -> Option<(String, bool)> {
     let name = sval(profile, "name");
     let auth = sval(profile, "auth");

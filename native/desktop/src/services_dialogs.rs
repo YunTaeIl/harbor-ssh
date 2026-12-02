@@ -21,10 +21,7 @@ use windows::{
 use windows_sys::Win32::{
     Foundation::*,
     UI::{
-        Controls::{
-            TaskDialogIndirect, EM_SETLIMITTEXT, EM_SETSEL, TASKDIALOGCONFIG, TASKDIALOG_BUTTON,
-            TDCBF_CANCEL_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_USE_COMMAND_LINKS,
-        },
+        Controls::{EM_SETLIMITTEXT, EM_SETSEL},
         Input::KeyboardAndMouse::SetFocus,
         Shell::{SHOpenWithDialog, OAIF_EXEC, OPENASINFO},
         WindowsAndMessaging::*,
@@ -69,57 +66,30 @@ pub enum Conflict {
 }
 
 pub unsafe fn download_conflict(owner: HWND, path: &Path, can_overwrite: bool) -> Option<Conflict> {
-    const OVERWRITE: i32 = 51;
-    const RENAME: i32 = 52;
-    const NUMBER: i32 = 53;
-    use windows_sys::core::w;
-    let mut buttons = Vec::with_capacity(3);
-    if can_overwrite {
-        buttons.push(TASKDIALOG_BUTTON {
-            nButtonID: OVERWRITE,
-            pszButtonText: w!("덮어쓰기\n다운로드가 끝나면 기존 파일을 교체합니다."),
-        });
-    }
-    buttons.extend([
-        TASKDIALOG_BUTTON {
-            nButtonID: RENAME,
-            pszButtonText: w!("이름 변경\n새 파일 이름을 입력합니다."),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: NUMBER,
-            pszButtonText: w!("자동 번호 붙이기\n파일 이름 끝에 (1), (2)처럼 번호를 붙입니다."),
-        },
-    ]);
-    let destination: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner,
-        dwFlags: TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION,
-        dwCommonButtons: TDCBF_CANCEL_BUTTON,
-        pszWindowTitle: w!("다운로드 이름 충돌"),
-        pszMainInstruction: w!("같은 이름의 항목이 있습니다"),
-        pszContent: destination.as_ptr(),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: IDCANCEL,
-        ..Default::default()
-    };
-    let mut button = 0;
-    if TaskDialogIndirect(
-        &config,
-        &mut button,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    ) < 0
-    {
-        return None;
-    }
-    match button {
-        OVERWRITE if can_overwrite => Some(Conflict::Overwrite),
-        RENAME => Some(Conflict::Rename),
-        NUMBER => Some(Conflict::AutoNumber),
-        _ => None,
-    }
+    let buttons = [
+        ("덮어쓰기", "다운로드가 끝나면 기존 파일을 교체합니다."),
+        ("이름 변경", "새 파일 이름을 입력합니다."),
+        (
+            "자동 번호 붙이기",
+            "파일 이름 끝에 (1), (2)처럼 번호를 붙입니다.",
+        ),
+    ];
+    let start = usize::from(!can_overwrite);
+    let file = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    let folder = path.parent().unwrap_or(path).to_string_lossy();
+    let index = crate::message_dialog::choose(
+        owner,
+        "다운로드 이름 충돌",
+        "같은 이름의 항목이 있습니다",
+        &format!("{file}\n{folder}"),
+        &buttons[start..],
+    )?;
+    [Conflict::Overwrite, Conflict::Rename, Conflict::AutoNumber]
+        .into_iter()
+        .nth(index + start)
 }
 
 pub unsafe fn permissions(owner: HWND, entry: &RemoteEntry, mode: u32) -> Option<u32> {

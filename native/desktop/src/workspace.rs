@@ -36,6 +36,8 @@ mod workspace_geometry;
 mod workspace_model;
 #[path = "workspace_presets.rs"]
 mod workspace_presets;
+#[path = "workspace_recent.rs"]
+mod workspace_recent;
 
 use workspace_chrome::*;
 use workspace_dialog::Kind;
@@ -56,8 +58,11 @@ const TAB_DOCK: u16 = 4416;
 const TAB_MOVE_TO: u16 = 4418;
 const PANE_STATUS_DETAIL: u16 = 4419;
 const TOGGLE_SIDE_PANEL: u16 = 4420;
+const RECENT_CHANGED: u32 = WM_APP + 226;
 const MIN_WIDTH: i32 = 790;
 const MIN_HEIGHT: i32 = 530;
+const DEFAULT_WIDTH: i32 = 1340;
+const DEFAULT_HEIGHT: i32 = 760;
 const SIDEBAR_DEFAULT: i32 = 220;
 pub(super) const FILE_WIDTH_DEFAULT: i32 = 300;
 pub(crate) const PANE_SERVICES_CHANGED: u16 = 4305;
@@ -155,6 +160,7 @@ struct Desk {
     library_open: bool,
     local: HWND,
     local_open: bool,
+    recent: Option<workspace_recent::RecentUi>,
     powershell: bool,
     closing: bool,
     layout: Layout,
@@ -173,6 +179,7 @@ impl Desk {
             library_open: false,
             local: null_mut(),
             local_open: true,
+            recent: None,
             powershell: crate::services_preferences::local_powershell(),
             closing: false,
             layout: Layout::default(),
@@ -219,14 +226,23 @@ impl Desk {
 enum SidePage {
     Sessions,
     Sftp,
+    Recent,
 }
 
 impl SidePage {
     fn get(panels: &Value) -> Self {
-        if panels["sidePage"].as_str() == Some("sftp") {
-            Self::Sftp
-        } else {
-            Self::Sessions
+        match panels["sidePage"].as_str() {
+            Some("sftp") => Self::Sftp,
+            Some("recent") => Self::Recent,
+            _ => Self::Sessions,
+        }
+    }
+
+    fn preference(self) -> &'static str {
+        match self {
+            Self::Sessions => "sessions",
+            Self::Sftp => "sftp",
+            Self::Recent => "recent",
         }
     }
 }
@@ -269,7 +285,27 @@ pub unsafe fn record_opened(pane: HWND) {
     if let Some(current) = desk(GetAncestor(pane, GA_ROOT)) {
         if let Some(tab) = current.tabs.iter().find(|tab| tab.hwnd == pane) {
             crate::services_preferences::remember_session(&tab.profile_id);
+            recent_changed();
         }
+    }
+}
+
+pub(super) unsafe fn recent_changed() {
+    HUB.with(|hub| {
+        for desk in &hub.borrow().windows {
+            PostMessageW(desk.hwnd, RECENT_CHANGED, 0, 0);
+        }
+    });
+}
+
+unsafe fn open_recent(hwnd: HWND, id: String, preset: bool) {
+    let Some(current) = desk(hwnd) else { return };
+    if preset {
+        if let Err(reason) = workspace_presets::restore(hwnd, &id) {
+            notify(hwnd, &reason);
+        }
+    } else {
+        crate::library_ui::connect_saved(current.library, id);
     }
 }
 
@@ -320,12 +356,7 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 unsafe fn notify(hwnd: HWND, message: &str) {
-    MessageBoxW(
-        hwnd,
-        wide(message).as_ptr(),
-        w!("Harbor SSH"),
-        MB_OK | MB_ICONINFORMATION,
-    );
+    crate::message_dialog::notice(hwnd, "Harbor SSH", message);
 }
 
 unsafe fn activate_window(hwnd: HWND) {
@@ -422,10 +453,22 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
     if IsIconic(hwnd) != 0 {
         return;
     }
-    chrome.layout(width);
     let (side, terminal_width, body_height) = client_area(hwnd, &current);
+    let local_visible = current.local_open && !current.library_open && current.broadcast.is_none();
     let side_open = side > RAIL_WIDTH;
-    let sftp = SidePage::get(&current.panels) == SidePage::Sftp;
+    let side_page = SidePage::get(&current.panels);
+    let recent_left = side_open && side_page == SidePage::Recent && current.broadcast.is_none();
+    let recent_width = crate::services_ui::from_dip(hwnd, workspace_recent::DEFAULT_WIDTH);
+    let recent_right = local_visible
+        && !recent_left
+        && current.recent.is_some()
+        && terminal_width - recent_width
+            >= crate::services_ui::from_dip(hwnd, workspace_recent::MIN_TERMINAL_WIDTH);
+    chrome.layout(width);
+    if let Some(recent) = current.recent.filter(|_| !recent_left && !recent_right) {
+        ShowWindow(recent.panel, SW_HIDE);
+    }
+    let sftp = side_page == SidePage::Sftp;
     let active = current.active();
     let panel_right = side - workspace_geometry::GUTTER;
     let dock =
@@ -441,7 +484,7 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
         current.local_open && !current.library_open,
     );
     chrome.terminal_contrast(crate::terminal_contrast::enabled());
-    chrome.side_navigation(current.broadcast.is_none(), side_open, sftp);
+    chrome.side_navigation(current.broadcast.is_none(), side_open.then_some(side_page));
     MoveWindow(
         chrome.status,
         6,
@@ -474,12 +517,12 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
     } else {
         ShowWindow(current.library, SW_HIDE);
     }
-    if current.local_open && !current.library_open {
+    if local_visible {
         MoveWindow(
             current.local,
             side,
             TOP_HEIGHT,
-            terminal_width,
+            terminal_width - if recent_right { recent_width } else { 0 },
             (height - TOP_HEIGHT).max(0),
             1,
         );
@@ -487,7 +530,7 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
     } else {
         ShowWindow(current.local, SW_HIDE);
     }
-    if side_open && !sftp {
+    if side_open && side_page == SidePage::Sessions {
         let metrics = update_metrics(&current, chrome);
         let metrics_height = if metrics {
             crate::metrics_view::HEIGHT + 12
@@ -517,6 +560,22 @@ unsafe fn render(hwnd: HWND, focus: bool, rebuild_tabs: bool) {
     } else {
         ShowWindow(current.sidebar, SW_HIDE);
         ShowWindow(chrome.metrics, SW_HIDE);
+    }
+    if let Some(recent) = current.recent.filter(|_| recent_left || recent_right) {
+        let (x, width) = if recent_left {
+            (RAIL_WIDTH, panel_right - RAIL_WIDTH)
+        } else {
+            (width - recent_width, recent_width)
+        };
+        SetWindowPos(
+            recent.panel,
+            HWND_TOP,
+            x,
+            TOP_HEIGHT,
+            width.max(1),
+            (body_height - TOP_HEIGHT).max(1),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
     if side_open && sftp && dock.is_none() {
         let hint = if active.is_some_and(|tab| crate::pane_is_connected(tab.hwnd)) {
@@ -880,8 +939,8 @@ unsafe fn open_window(bounds: Option<Bounds>) -> Result<HWND, String> {
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        1110,
-        720,
+        DEFAULT_WIDTH,
+        DEFAULT_HEIGHT,
         null_mut(),
         null_mut(),
         instance,
@@ -904,6 +963,7 @@ unsafe fn open_window(bounds: Option<Bounds>) -> Result<HWND, String> {
     let library = crate::library_ui::create(hwnd, store.clone());
     let sidebar = crate::library_ui::create_compact(hwnd, store);
     let local = crate::create_window_for(hwnd, None);
+    let recent = workspace_recent::RecentUi::create(hwnd);
     if library.is_null() || sidebar.is_null() || local.is_null() {
         DestroyWindow(hwnd);
         return Err("세션 보관함 또는 로컬 터미널을 열 수 없습니다.".into());
@@ -913,9 +973,28 @@ unsafe fn open_window(bounds: Option<Bounds>) -> Result<HWND, String> {
         desk.library = library;
         desk.sidebar = sidebar;
         desk.local = local;
+        desk.recent = (!recent.panel.is_null()).then_some(recent);
     });
     if let Some(bounds) = bounds {
         restore_bounds(hwnd, bounds);
+    } else if let Some(current) = desk(hwnd) {
+        let prefs = SidebarPrefs::from_panels(&current.panels);
+        let left = RAIL_WIDTH
+            + if prefs.open {
+                prefs.width + workspace_geometry::GUTTER
+            } else {
+                0
+            };
+        let recent_and_terminal = crate::services_ui::from_dip(
+            hwnd,
+            workspace_recent::DEFAULT_WIDTH + workspace_recent::MIN_TERMINAL_WIDTH,
+        );
+        workspace_geometry::fit_default_window(
+            hwnd,
+            crate::services_ui::from_dip(hwnd, DEFAULT_WIDTH),
+            crate::services_ui::from_dip(hwnd, DEFAULT_HEIGHT),
+            left + recent_and_terminal,
+        );
     }
     if IsWindowVisible(hwnd) == 0 {
         ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -970,7 +1049,12 @@ unsafe fn close_window(hwnd: HWND) {
 }
 
 pub(super) unsafe fn confirm_ssh_close(hwnd: HWND, connected: usize) -> bool {
-    crate::session_close_dialog::confirm(hwnd, connected)
+    crate::message_dialog::confirm(
+        hwnd,
+        "SSH 세션 종료 확인",
+        "SSH 연결을 종료할까요?",
+        &format!("연결된 SSH 세션 {connected}개가 종료됩니다."),
+    )
 }
 
 unsafe fn request_close(hwnd: HWND) {
@@ -1055,11 +1139,7 @@ unsafe fn switch_side_page(hwnd: HWND, page: SidePage, toggle: bool) {
             || !SidebarPrefs::from_panels(&desk.panels).open
             || SidePage::get(&desk.panels) != page;
         desk.panels["sideOpen"] = json!(open);
-        desk.panels["sidePage"] = json!(if page == SidePage::Sftp {
-            "sftp"
-        } else {
-            "sessions"
-        });
+        desk.panels["sidePage"] = json!(page.preference());
         (open, desk.active().map(|tab| tab.hwnd))
     }) else {
         return;
@@ -1129,6 +1209,9 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
         }
         LIBRARY_CHANGED => {
             if let Some(current) = desk(hwnd).filter(|desk| desk.library == child) {
+                if let Some(recent) = current.recent {
+                    recent.refresh();
+                }
                 if let Ok(data) = crate::connection::store()
                     .and_then(|store| store.library().map_err(|error| error.to_string()))
                 {
@@ -1209,6 +1292,10 @@ unsafe fn command(hwnd: HWND, id: u16, code: u16, child: HWND) -> bool {
             Ok(())
         }
         CMD_LOCAL => show_local(hwnd, None),
+        CMD_SIDE_RECENT => {
+            switch_side_page(hwnd, SidePage::Recent, true);
+            Ok(())
+        }
         CMD_POWERSHELL => {
             let powershell = desk(hwnd).is_some_and(|desk| !desk.powershell);
             show_local(hwnd, Some(powershell))
@@ -1351,6 +1438,12 @@ unsafe extern "system" fn wndproc(
             render(hwnd, false, false);
             return 0;
         }
+        RECENT_CHANGED => {
+            if let Some(recent) = desk(hwnd).and_then(|desk| desk.recent) {
+                recent.refresh();
+            }
+            return 0;
+        }
         WM_COMMAND if command(hwnd, wparam as u16, (wparam >> 16) as u16, lparam as HWND) => {
             return 0
         }
@@ -1383,6 +1476,7 @@ unsafe extern "system" fn wndproc(
             return 0;
         }
         WM_DESTROY => {
+            workspace_drag::cancel(hwnd);
             workspace_dialog::close(hwnd);
             workspace_actions::discard(hwnd);
         }

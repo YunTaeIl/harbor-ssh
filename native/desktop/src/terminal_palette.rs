@@ -63,6 +63,7 @@ pub(super) struct Settings {
     pub light: bool,
     dark: Palette,
     light_colors: Palette,
+    bright_bold: [bool; 2],
 }
 
 impl Default for Settings {
@@ -71,6 +72,7 @@ impl Default for Settings {
             light: false,
             dark: DARK,
             light_colors: LIGHT,
+            bright_bold: [false; 2],
         }
     }
 }
@@ -93,6 +95,8 @@ impl Settings {
             light: data["active"].as_str() == Some("light"),
             dark: read("dark", DARK),
             light_colors: read("light", LIGHT),
+            bright_bold: ["dark", "light"]
+                .map(|mode| data["brightBold"][mode].as_bool().unwrap_or(false)),
         }
     }
 
@@ -114,6 +118,22 @@ impl Settings {
 
     pub fn reset(&mut self) {
         self.replace(if self.light { LIGHT } else { DARK });
+        self.set_bright_bold(false);
+    }
+
+    pub fn bright_bold(self) -> bool {
+        self.bright_bold[usize::from(self.light)]
+    }
+
+    pub fn set_bright_bold(&mut self, value: bool) {
+        self.bright_bold[usize::from(self.light)] = value;
+    }
+
+    pub fn foreground_style(self, color: vt100::Color, bold: bool) -> (vt100::Color, bool) {
+        match (self.bright_bold(), bold, color) {
+            (true, true, vt100::Color::Idx(index @ 0..=7)) => (vt100::Color::Idx(index + 8), false),
+            _ => (color, bold),
+        }
     }
 
     pub fn selection(self) -> COLORREF {
@@ -141,6 +161,7 @@ pub(super) fn save(settings: Settings) -> Result<(), String> {
         "active": if settings.light { "light" } else { "dark" },
         "dark": settings.dark,
         "light": settings.light_colors,
+        "brightBold": {"dark": settings.bright_bold[0], "light": settings.bright_bold[1]},
     }))?;
     CURRENT.with(|current| current.set(settings));
     Ok(())
@@ -216,7 +237,38 @@ fn import_moba(text: &str, palette: &mut Palette) -> usize {
     seen.into_iter().filter(|seen| *seen).count()
 }
 
-pub(super) fn read_moba(path: &Path, palette: &mut Palette) -> Result<usize, String> {
+fn moba_bright_bold(text: &str) -> Option<bool> {
+    let mut preferences = true;
+    let mut by_font = None;
+    let mut by_color = None;
+    for line in text.split(['\r', '\n']).map(str::trim) {
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|name| name.strip_suffix(']'))
+        {
+            preferences = ["Misc", "Terminal", "Colors"]
+                .iter()
+                .any(|key| name.eq_ignore_ascii_case(key));
+        } else if preferences {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let flag = match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "yes" | "true" => true,
+                "0" | "no" | "false" => false,
+                _ => continue,
+            };
+            match key.trim().to_ascii_lowercase().as_str() {
+                "boldasfont" => by_font = Some(!flag),
+                "boldascolour" | "boldascolor" => by_color = Some(flag),
+                _ => {}
+            }
+        }
+    }
+    by_color.or(by_font)
+}
+
+pub(super) fn read_moba(path: &Path, settings: &mut Settings) -> Result<usize, String> {
     const MAX: u64 = 8 * 1024 * 1024;
     let mut bytes = Vec::new();
     File::open(path)
@@ -225,11 +277,17 @@ pub(super) fn read_moba(path: &Path, palette: &mut Palette) -> Result<usize, Str
     if bytes.len() as u64 > MAX {
         return Err("색상 파일이 너무 큽니다. MobaXterm 색상 테마 파일을 선택하세요.".into());
     }
-    let count = import_moba(&harbor_session_import::decode_text(&bytes), palette);
+    let text = harbor_session_import::decode_text(&bytes);
+    let mut colors = settings.colors();
+    let count = import_moba(&text, &mut colors);
     if count == 0 {
         return Err(
             "색상 값을 찾지 못했습니다. MobaXterm.ini 또는 텍스트 색상 테마를 선택하세요.".into(),
         );
+    }
+    settings.replace(colors);
+    if let Some(value) = moba_bright_bold(&text) {
+        settings.set_bright_bold(value);
     }
     Ok(count)
 }
@@ -251,5 +309,33 @@ mod tests {
         assert_eq!(palette[12], rgb(86, 145, 221));
         assert_eq!(palette[BACKGROUND], rgb(10, 20, 30));
         assert_eq!(palette[7], DARK[7]);
+    }
+
+    #[test]
+    fn moba_bold_color_promotes_only_a_bold_standard_foreground() {
+        let mut settings = Settings::default();
+        assert_eq!(
+            moba_bright_bold("[Misc]\nBoldAsFont=0\n[Bookmarks]\nBoldAsColour=no"),
+            Some(true)
+        );
+        assert_eq!(
+            moba_bright_bold("[Terminal]\nBoldAsFont=0\nBoldAsColour=no"),
+            Some(false)
+        );
+        settings.set_bright_bold(true);
+        for (color, bold, expected) in [
+            (vt100::Color::Idx(4), true, (vt100::Color::Idx(12), false)),
+            (vt100::Color::Idx(4), false, (vt100::Color::Idx(4), false)),
+            (vt100::Color::Idx(12), true, (vt100::Color::Idx(12), true)),
+            (
+                vt100::Color::Rgb(1, 2, 3),
+                true,
+                (vt100::Color::Rgb(1, 2, 3), true),
+            ),
+        ] {
+            assert_eq!(settings.foreground_style(color, bold), expected);
+        }
+        settings.light = true;
+        assert!(!settings.bright_bold());
     }
 }

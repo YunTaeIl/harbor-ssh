@@ -159,6 +159,8 @@ pub unsafe fn restore(owner: HWND, preset_id: &str) -> Result<(), String> {
     }
 
     if let Some(hwnd) = focus_target.filter(|hwnd| desk(*hwnd).is_some()) {
+        crate::services_preferences::remember_preset(preset_id);
+        super::recent_changed();
         activate_window(hwnd);
         render(hwnd, true, false);
     }

@@ -34,14 +34,16 @@ pub const TERMINAL: COLORREF = rgb(0x1c, 0x1d, 0x1c);
 pub const TERMINAL_TEXT: COLORREF = rgb(0xeb, 0xe9, 0xe1);
 pub const TERMINAL_CURSOR: COLORREF = rgb(0xdb, 0xbf, 0x8b);
 pub const TEXT_LIST: u32 = (LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32;
+pub(crate) const NEUTRAL_BUTTONS: windows_sys::core::PCWSTR =
+    windows_sys::core::w!("HarborNeutralButtons");
 
 thread_local! {
     static HIGH_CONTRAST: std::cell::Cell<bool> = std::cell::Cell::new(high_contrast());
-    static BRUSHES: Brushes = Brushes([CANVAS, CHROME, SURFACE, HOVER, LINE, PAPER, ACCENT, SELECTED, TERMINAL]
+    static BRUSHES: Brushes = Brushes([CANVAS, CHROME, SURFACE, HOVER, LINE, PAPER, ACCENT, SELECTED, TERMINAL, MUTED]
         .map(|color| (color, unsafe { CreateSolidBrush(color) })));
 }
 
-struct Brushes([(COLORREF, HBRUSH); 9]);
+struct Brushes([(COLORREF, HBRUSH); 10]);
 
 impl Drop for Brushes {
     fn drop(&mut self) {
@@ -483,7 +485,7 @@ unsafe extern "system" fn window_proc(
                             return CDRF_SKIPDEFAULT as LRESULT;
                         }
                     } else if class_is(hdr.hwndFrom, "SysTreeView32") {
-                        return draw_tree_selection(&*(lp as *const NMTVCUSTOMDRAW));
+                        return draw_tree_selection(&mut *(lp as *mut NMTVCUSTOMDRAW));
                     }
                 }
             }
@@ -496,47 +498,39 @@ unsafe extern "system" fn window_proc(
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
-unsafe fn draw_tree_selection(draw: &NMTVCUSTOMDRAW) -> LRESULT {
+unsafe fn draw_tree_selection(draw: &mut NMTVCUSTOMDRAW) -> LRESULT {
     let item = &draw.nmcd;
     let hwnd = item.hdr.hwndFrom;
-    // Let the tree draw its expand buttons, indents, and connectors before painting the label.
     match item.dwDrawStage {
-        CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as LRESULT,
-        CDDS_ITEMPREPAINT => {
-            let drop_target = SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_DROPHILITE as usize, 0);
-            if item.dwItemSpec as isize == drop_target
-                || item.uItemState & CDIS_SELECTED != 0
-                || SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_CARET as usize, 0)
-                    == item.dwItemSpec as isize
-            {
-                CDRF_NOTIFYPOSTPAINT as LRESULT
-            } else {
-                CDRF_DODEFAULT as LRESULT
-            }
+        CDDS_PREPAINT => {
+            let target = crate::library_ui::active_drop_target(hwnd);
+            (CDRF_NOTIFYITEMDRAW | if target != 0 { CDRF_NOTIFYPOSTPAINT } else { 0 }) as LRESULT
         }
-        CDDS_ITEMPOSTPAINT => {
-            let mut text = [0u16; 1024];
-            let mut row = TVITEMW {
-                mask: TVIF_TEXT,
-                hItem: item.dwItemSpec as HTREEITEM,
-                pszText: text.as_mut_ptr(),
-                cchTextMax: text.len() as i32,
-                ..Default::default()
-            };
-            let mut rect = RECT::default();
-            std::ptr::write_unaligned((&mut rect as *mut RECT).cast::<HTREEITEM>(), row.hItem);
-            if SendMessageW(hwnd, TVM_GETITEMRECT, 1, &mut rect as *mut _ as LPARAM) != 0
-                && SendMessageW(hwnd, TVM_GETITEMW, 0, &mut row as *mut _ as LPARAM) != 0
-            {
-                FillRect(item.hdc, &rect, brush(SELECTED));
-                if item.uItemState & CDIS_FOCUS != 0 {
-                    FrameRect(item.hdc, &rect, brush(ACCENT));
-                }
-                rect.left += 2;
-                let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
-                label(item.hdc, font, &mut rect, &text, PAPER, DT_LEFT);
+        CDDS_POSTPAINT => {
+            let target = crate::library_ui::active_drop_target(hwnd);
+            if let Some(bounds) = crate::library_ui::drag::branch_bounds(hwnd, target) {
+                FillRect(
+                    item.hdc,
+                    &RECT {
+                        right: bounds.left + 3,
+                        ..bounds
+                    },
+                    brush(MUTED),
+                );
             }
             CDRF_DODEFAULT as LRESULT
+        }
+        CDDS_ITEMPREPAINT => {
+            let selected = SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_CARET as usize, 0)
+                == item.dwItemSpec as isize;
+            let targeted = crate::library_ui::active_drop_target(hwnd) == item.dwItemSpec as isize;
+            draw.clrText = PAPER;
+            draw.clrTextBk = if selected || targeted {
+                SELECTED
+            } else {
+                CHROME
+            };
+            (CDRF_NEWFONT | CDRF_SKIPPOSTPAINT) as LRESULT
         }
         _ => CDRF_DODEFAULT as LRESULT,
     }
@@ -559,7 +553,8 @@ unsafe fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
     let hot = draw.uItemState & CDIS_HOT != 0;
     let focused = draw.uItemState & CDIS_FOCUS != 0
         && SendMessageW(button, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0;
-    let primary = active && kind == BS_DEFPUSHBUTTON;
+    let neutral = !GetPropW(GetParent(button), NEUTRAL_BUTTONS).is_null();
+    let primary = active && kind == BS_DEFPUSHBUTTON && !neutral;
     let fg = if !active {
         DISABLED
     } else if primary {
@@ -621,7 +616,13 @@ unsafe fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
         } else {
             SURFACE
         };
-        let border = if focused || checked { ACCENT } else { LINE };
+        let border = if focused && neutral {
+            MUTED
+        } else if focused || checked {
+            ACCENT
+        } else {
+            LINE
+        };
         FillRect(dc, &rect, brush(CANVAS));
         let old_brush = SelectObject(dc, brush(bg));
         let pen = CreatePen(PS_SOLID, 1, border);

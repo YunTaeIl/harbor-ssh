@@ -27,6 +27,7 @@ pub const CMD_SIDE_SESSIONS: u16 = 4433;
 pub const CMD_SIDE_SFTP: u16 = 4434;
 pub const CMD_TERMINAL_CONTRAST: u16 = 4435;
 pub const CMD_TERMINAL_COLORS: u16 = 4436;
+pub const CMD_SIDE_RECENT: u16 = 4437;
 pub const RAIL_WIDTH: i32 = 61;
 
 const IDC_TAB: usize = 5000;
@@ -53,7 +54,7 @@ pub struct Chrome {
     pub metrics: HWND,
     buttons: [HWND; LABELS.len()],
     local_tab: HWND,
-    rail: [HWND; 2],
+    rail: [HWND; 3],
     pub sftp_hint: HWND,
 }
 
@@ -181,8 +182,12 @@ impl Chrome {
             )
         };
         let local_tab = tab_button("로컬 터미널", CMD_LOCAL);
-        let rail = [("세션", CMD_SIDE_SESSIONS), ("SFTP", CMD_SIDE_SFTP)]
-            .map(|(label, id)| tab_button(label, id));
+        let rail = [
+            ("세션", CMD_SIDE_SESSIONS),
+            ("SFTP", CMD_SIDE_SFTP),
+            ("최근", CMD_SIDE_RECENT),
+        ]
+        .map(|(label, id)| tab_button(label, id));
         let sftp_hint = crate::library_ui::win::control(parent, 0, "STATIC", "", 0, 0);
         if local_tab.is_null() || rail.contains(&null_mut()) || sftp_hint.is_null() {
             return Err("세로 탭을 만들 수 없습니다.".into());
@@ -314,15 +319,19 @@ impl Chrome {
         SendMessageW(self.local_tab, BM_SETCHECK, usize::from(active), 0);
     }
 
-    pub unsafe fn side_navigation(self, visible: bool, open: bool, sftp: bool) {
-        for (index, button) in self.rail.into_iter().enumerate() {
+    pub(super) unsafe fn side_navigation(self, visible: bool, active: Option<super::SidePage>) {
+        for (index, (button, page)) in self
+            .rail
+            .into_iter()
+            .zip([
+                super::SidePage::Sessions,
+                super::SidePage::Sftp,
+                super::SidePage::Recent,
+            ])
+            .enumerate()
+        {
             ShowWindow(button, if visible { SW_SHOWNA } else { SW_HIDE });
-            SendMessageW(
-                button,
-                BM_SETCHECK,
-                usize::from(open && (index == 1) == sftp),
-                0,
-            );
+            SendMessageW(button, BM_SETCHECK, usize::from(active == Some(page)), 0);
             SetWindowPos(
                 button,
                 null_mut(),

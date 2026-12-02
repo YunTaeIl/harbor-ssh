@@ -34,10 +34,9 @@ fn library_moves_validation_and_unknown_fields() {
     assert!(store
         .save_preset("fixture", &json!([{"tabs":[{"profileId":"s"}]}]))
         .is_err());
-    store.remove_folder(&root).unwrap();
     let lib = store.library().unwrap();
-    assert_eq!(lib["folders"][0]["parentId"], "");
-    assert_eq!(lib["sessions"][0]["folderId"], "");
+    assert_eq!(lib["folders"][1]["parentId"], root);
+    assert_eq!(lib["sessions"][0]["folderId"], root);
     assert_eq!(lib["sessions"][0]["remembered"], true);
     assert!(lib["sessions"][0].get("secret").is_none());
     assert_eq!(
@@ -48,6 +47,41 @@ fn library_moves_validation_and_unknown_fields() {
     assert_eq!(raw["sessions"][0]["secret"], "opaque");
     assert_eq!(raw["sessions"][0]["future"], 17);
     assert_eq!(raw["siteExtension"]["keep"], true);
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn removing_a_folder_deletes_only_its_subtree() {
+    let dir = scratch();
+    let path = dir.join("sessions.json");
+    let other = json!({"id":"keep", "folderId":"other", "secret":"opaque"});
+    let root = json!({
+        "sessions": [
+            {"id":"parent", "folderId":"root"}, {"id":"deep", "folderId":"grandchild"}, other,
+            {"id":"unfiled", "folderId":""}
+        ],
+        "folders": [
+            {"id":"root", "parentId":""}, {"id":"child", "parentId":"root"},
+            {"id":"grandchild", "parentId":"child"}, {"id":"other", "parentId":""}
+        ],
+        "hosts":{"shared":"SHA256:fixture"}, "presets":[{"id":"saved"}]
+    });
+    let bytes = serde_json::to_vec(&root).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let store = HarborStore::open_fixture(&dir).unwrap();
+    assert!(store.remove_folder("").is_err());
+    assert!(store.remove_folder("missing").is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    store.remove_folder("root").unwrap();
+    let saved = store.read().unwrap();
+    assert_eq!(saved["folders"], json!([root["folders"][3]]));
+    assert_eq!(
+        saved["sessions"],
+        json!([root["sessions"][2], root["sessions"][3]])
+    );
+    assert_eq!(saved["hosts"], root["hosts"]);
+    assert_eq!(saved["presets"], root["presets"]);
     drop(store);
     fs::remove_dir_all(dir).unwrap();
 }

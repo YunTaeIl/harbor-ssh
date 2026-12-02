@@ -22,6 +22,7 @@ const HEX: i32 = 774;
 const CHOOSE: i32 = 775;
 const IMPORT: i32 = 776;
 const STATUS: i32 = 777;
+const BRIGHT_BOLD: i32 = 778;
 const SWATCH: i32 = 790;
 const CENTER: u32 = 0x0200;
 
@@ -75,6 +76,12 @@ unsafe fn refresh(hwnd: HWND, state: &Dialog) {
     win::set_text(GetDlgItem(hwnd, HEX), &palette::hex(draft.colors()[index]));
     state.updating_hex.set(false);
     allow_save(hwnd, true);
+    SendMessageW(
+        GetDlgItem(hwnd, BRIGHT_BOLD),
+        BM_SETCHECK,
+        usize::from(draft.bright_bold()),
+        0,
+    );
     repaint(hwnd, (SWATCH..SWATCH + COUNT as i32).chain([PREVIEW]));
 }
 
@@ -157,6 +164,13 @@ unsafe fn init(hwnd: HWND, state: &Dialog) {
     );
     SendMessageW(hex, EM_SETLIMITTEXT, 7, 0);
     item(CHOOSE, "button", "색 선택…", WS_TABSTOP, [149, 229, 60, 19]);
+    item(
+        BRIGHT_BOLD,
+        "button",
+        "굵은 ANSI 글자는 밝은 색으로",
+        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        [217, 229, 125, 19],
+    );
     item(STATUS, "static", "", CENTER | 0x80, [12, 253, 330, 17]);
 
     item(
@@ -187,7 +201,9 @@ unsafe fn fill(dc: HDC, rect: &RECT, color: COLORREF) {
 }
 
 unsafe fn preview(draw: &DRAWITEMSTRUCT, state: &Dialog) {
-    let colors = state.draft.get().colors();
+    let draft = state.draft.get();
+    let colors = draft.colors();
+    let bold_blue = if draft.bright_bold() { 12 } else { 4 };
     let bg = colors[BACKGROUND];
     fill(draw.hDC, &draw.rcItem, bg);
     let font = SelectObject(draw.hDC, state.fonts.normal());
@@ -208,7 +224,7 @@ unsafe fn preview(draw: &DRAWITEMSTRUCT, state: &Dialog) {
         [
             (FOREGROUND, "README.md   "),
             (4, "Downloads/   "),
-            (12, "src/   "),
+            (bold_blue, "src/   "),
             (1, "archive.zip"),
         ],
         [
@@ -326,10 +342,8 @@ unsafe fn import(hwnd: HWND, state: &Dialog) {
         return;
     };
     let mut draft = state.draft.get();
-    let mut colors = draft.colors();
-    match palette::read_moba(&file, &mut colors) {
+    match palette::read_moba(&file, &mut draft) {
         Ok(count) => {
-            draft.replace(colors);
             state.draft.set(draft);
             refresh(hwnd, state);
             status(
@@ -405,6 +419,14 @@ unsafe extern "system" fn dialog(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARA
                 }
                 CHOOSE => choose(hwnd, state),
                 IMPORT => import(hwnd, state),
+                BRIGHT_BOLD => {
+                    let checked =
+                        SendMessageW(GetDlgItem(hwnd, BRIGHT_BOLD), BM_GETCHECK, 0, 0) != 0;
+                    let mut draft = state.draft.get();
+                    draft.set_bright_bold(checked);
+                    state.draft.set(draft);
+                    repaint(hwnd, [PREVIEW]);
+                }
                 id if (SWATCH..SWATCH + COUNT as i32).contains(&id) => {
                     state.selected.set((id - SWATCH) as usize);
                     status(hwnd, "");
