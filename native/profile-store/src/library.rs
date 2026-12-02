@@ -86,6 +86,24 @@ fn duplicate_sibling_name(
     })
 }
 
+fn move_sessions(data: &mut Value, ids: &HashSet<&str>, parent: &str) -> io::Result<()> {
+    let sessions = data
+        .get_mut("sessions")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| err("session not found"))?;
+    let mut moved = 0;
+    for session in sessions {
+        if get_str(session, "id").is_some_and(|id| ids.contains(id)) {
+            as_obj(session).insert("folderId".into(), json!(parent));
+            moved += 1;
+        }
+    }
+    if moved != ids.len() {
+        return Err(err("session not found"));
+    }
+    Ok(())
+}
+
 impl HarborStore {
     pub fn library(&self) -> io::Result<Value> {
         let data = self.read()?;
@@ -148,6 +166,28 @@ impl HarborStore {
     }
 
     pub fn save_folder(&self, id: Option<&str>, name: &str, parent: &str) -> io::Result<String> {
+        self.write_folder(id, name, parent, &HashSet::new())
+    }
+
+    pub fn group_profiles(&self, ids: &[String], name: &str, parent: &str) -> io::Result<String> {
+        if ids.is_empty() {
+            return Err(err("session not found"));
+        }
+        self.write_folder(
+            None,
+            name,
+            parent,
+            &ids.iter().map(String::as_str).collect(),
+        )
+    }
+
+    fn write_folder(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        parent: &str,
+        grouped: &HashSet<&str>,
+    ) -> io::Result<String> {
         let name = name.trim();
         if name.is_empty() || name.contains('/') || name.contains('\\') {
             return Err(err("invalid folder name"));
@@ -193,6 +233,9 @@ impl HarborStore {
                     nid
                 }
             };
+            if !grouped.is_empty() {
+                move_sessions(data, grouped, &result_id)?;
+            }
             Ok(result_id)
         })
     }
@@ -244,22 +287,7 @@ impl HarborStore {
         self.update(|data| {
             as_obj(data);
             require_folder(data, parent)?;
-            let sessions = data
-                .get_mut("sessions")
-                .and_then(|v| v.as_array_mut())
-                .ok_or_else(|| err("session not found"))?;
-            let mut moved = 0;
-            for session in sessions.iter_mut() {
-                if get_str(session, "id").is_some_and(|id| ids.contains(id)) {
-                    as_obj(session).insert("folderId".into(), json!(parent));
-                    moved += 1;
-                }
-            }
-            if moved == ids.len() {
-                Ok(())
-            } else {
-                Err(err("session not found"))
-            }
+            move_sessions(data, &ids, parent)
         })
     }
 
@@ -395,13 +423,18 @@ impl HarborStore {
     }
 
     pub fn remove_profile(&self, id: &str) -> io::Result<()> {
+        self.remove_profiles(&[id])
+    }
+
+    pub fn remove_profiles(&self, ids: &[impl AsRef<str>]) -> io::Result<()> {
+        let ids: HashSet<_> = ids.iter().map(AsRef::as_ref).collect();
         self.update(|data| {
             as_obj(data);
             let sessions = data
                 .get_mut("sessions")
                 .and_then(|v| v.as_array_mut())
                 .ok_or_else(|| err("session not found"))?;
-            sessions.retain(|p| get_str(p, "id") != Some(id));
+            sessions.retain(|p| !get_str(p, "id").is_some_and(|id| ids.contains(id)));
             Ok(())
         })
     }

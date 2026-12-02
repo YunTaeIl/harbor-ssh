@@ -1,7 +1,11 @@
 //! Session persistence: save, duplicate-aware import, remember-login.
 
 use serde_json::{json, Map, Value};
-use std::io;
+use std::{
+    collections::BTreeMap,
+    io,
+    net::{IpAddr, Ipv4Addr},
+};
 
 use super::{new_id, vault, HarborStore};
 
@@ -310,6 +314,38 @@ impl HarborStore {
     }
 
     pub fn import_profiles(&self, rows: &[Value], parent: &str) -> io::Result<Value> {
+        let (_, added, duplicates) = self.import_rows(rows, parent, false)?;
+        Ok(json!({ "added": added, "duplicates": duplicates }))
+    }
+
+    pub fn import_tailscale_peers(
+        &self,
+        ips: &BTreeMap<Ipv4Addr, String>,
+    ) -> io::Result<(String, usize, usize)> {
+        if ips.is_empty() {
+            return Err(invalid("no Tailscale addresses to import"));
+        }
+        let rows = ips
+            .iter()
+            .map(|(ip, hostname)| {
+                let ip = ip.to_string();
+                let name = if hostname.trim().is_empty() || hostname == &ip {
+                    ip.clone()
+                } else {
+                    format!("{ip}({})", hostname.trim())
+                };
+                json!({"group": [], "name": name, "host": ip, "port": 22, "user": "", "keyFile": ""})
+            })
+            .collect::<Vec<_>>();
+        self.import_rows(&rows, "", true)
+    }
+
+    fn import_rows(
+        &self,
+        rows: &[Value],
+        parent: &str,
+        tailscale: bool,
+    ) -> io::Result<(String, usize, usize)> {
         // Validate rows schema fully before commit.
         struct Row {
             group: Vec<String>,
@@ -376,6 +412,41 @@ impl HarborStore {
                 return Err(invalid("invalid import parent"));
             }
 
+            let (parent, migrate_ipv6) = if tailscale {
+                let folders = folders_array_mut(data).unwrap();
+                let existing = folders
+                    .iter()
+                    .position(|f| f["source"] == "tailscale")
+                    .or_else(|| {
+                        folders.iter().position(|f| {
+                            as_str(f, "parentId").unwrap_or("").is_empty()
+                                && as_str(f, "name")
+                                    .is_some_and(|name| name.eq_ignore_ascii_case("Tailscale"))
+                        })
+                    });
+                if let Some(index) = existing {
+                    let folder = &mut folders[index];
+                    let id = as_str(folder, "id")
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| invalid("invalid Tailscale folder"))?
+                        .to_owned();
+                    let migrate =
+                        folder["source"] == "tailscale" && folder["tailscaleIpv4Only"] != true;
+                    folder["source"] = json!("tailscale");
+                    folder["tailscaleIpv4Only"] = json!(true);
+                    (id, migrate)
+                } else {
+                    let id = new_id()?;
+                    folders.push(json!({
+                        "id": id, "parentId": "", "name": "Tailscale", "source": "tailscale",
+                        "tailscaleIpv4Only": true
+                    }));
+                    (id, false)
+                }
+            } else {
+                (parent.to_owned(), false)
+            };
+
             // Pre-generate all ids we might need so validation errors can't leave partial state.
             // We'll allocate ids lazily via new_id() but only after validation of structure done.
             // Since new_id can fail, generate in advance conservatively: folders up to sum groups + rows.
@@ -401,7 +472,7 @@ impl HarborStore {
             let mut created_folders: Vec<(String, String, String)> = Vec::new(); // (id, parentId, name)
             let mut plans: Vec<Plan> = Vec::with_capacity(parsed.len());
             for row in &parsed {
-                let mut folder_id = parent.to_string();
+                let mut folder_id = parent.clone();
                 for name in &row.group {
                     let key = (folder_id.clone(), name.to_lowercase());
                     if let Some(existing) = by_folder.get(&key) {
@@ -416,9 +487,46 @@ impl HarborStore {
                 plans.push(Plan { folder_id });
             }
 
+            if tailscale {
+                let names = parsed
+                    .iter()
+                    .map(|row| (row.host.as_str(), row.name.as_str()))
+                    .collect::<std::collections::HashMap<_, _>>();
+                sessions_array_mut(data).unwrap().retain_mut(|session| {
+                    let host = as_str(session, "host").unwrap_or("");
+                    if as_str(session, "folderId") != Some(&parent)
+                        || as_str(session, "name") != Some(host)
+                        || session.get("port").and_then(|value| parse_port(value).ok()) != Some(22)
+                    {
+                        return true;
+                    }
+                    if let Some(&name) = names.get(host) {
+                        session["name"] = json!(name);
+                        return true;
+                    }
+                    // Remove the unedited raw IPv6 records created by the first Tailscale importer.
+                    !(migrate_ipv6
+                        && host.parse::<std::net::Ipv6Addr>().is_ok()
+                        && as_str(session, "user") == Some("")
+                        && as_str(session, "auth") == Some("password")
+                        && as_str(session, "keyFile") == Some("")
+                        && session.get("secret").is_some_and(Value::is_null)
+                        && session.as_object().is_some_and(|fields| fields.len() == 9))
+                });
+            }
+
             // Existing identities.
             let identity =
                 |folder_id: &str, name: &str, host: &str, port: u16, user: &str| -> String {
+                    if tailscale {
+                        let host = host
+                            .trim()
+                            .trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .parse::<IpAddr>()
+                            .map_or_else(|_| host.to_lowercase(), |ip| ip.to_string());
+                        return format!("{folder_id}|{host}|{port}");
+                    }
                     format!(
                         "{}|{}|{}|{}|{}",
                         folder_id,
@@ -496,7 +604,7 @@ impl HarborStore {
             }
 
             let duplicates = rows.len() - added;
-            Ok(json!({ "added": added, "duplicates": duplicates }))
+            Ok((parent, added, duplicates))
         })
     }
 
