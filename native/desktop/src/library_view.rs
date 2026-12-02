@@ -194,6 +194,11 @@ impl Catalog {
         self.folder_by_id.get(id).map(|&i| &self.folders[i])
     }
 
+    pub(super) fn is_tailscale_folder(&self, id: &str) -> bool {
+        self.folder(id)
+            .is_some_and(|folder| folder["source"] == "tailscale")
+    }
+
     fn folder_name(&self, id: &str) -> String {
         self.folder(id).map(|f| s(f, "name")).unwrap_or_default()
     }
@@ -231,7 +236,7 @@ impl Tree {
     pub(super) unsafe fn set_icons(&mut self, tree: HWND) {
         let dc = GetDC(tree);
         let image_dc = CreateCompatibleDC(dc);
-        let bitmap = CreateCompatibleBitmap(dc, 36, 16);
+        let bitmap = CreateCompatibleBitmap(dc, 72, 16);
         ReleaseDC(tree, dc);
         let previous = SelectObject(image_dc, bitmap);
         let mask = crate::rgb(255, 0, 255);
@@ -241,7 +246,7 @@ impl Tree {
             &RECT {
                 left: 0,
                 top: 0,
-                right: 36,
+                right: 72,
                 bottom: 16,
             },
             background,
@@ -271,10 +276,23 @@ impl Tree {
         }
         SelectObject(image_dc, old_brush);
         SelectObject(image_dc, old_pen);
+        let bright = if crate::theme::enabled() {
+            crate::rgb(240, 240, 240)
+        } else {
+            GetSysColor(COLOR_WINDOWTEXT)
+        };
+        let muted = if crate::theme::enabled() {
+            crate::rgb(118, 118, 118)
+        } else {
+            GetSysColor(COLOR_GRAYTEXT)
+        };
+        crate::theme::draw_tailscale_logo(image_dc, 38, 2, bright, muted);
+        BitBlt(image_dc, 54, 0, 18, 16, image_dc, 18, 0, SRCCOPY);
+        super::draw_ping_marker(image_dc, 68, 12);
         SelectObject(image_dc, previous);
         DeleteObject(pen);
         DeleteDC(image_dc);
-        self.images = ImageList_Create(18, 16, ILC_COLOR32 | ILC_MASK, 2, 0);
+        self.images = ImageList_Create(18, 16, ILC_COLOR32 | ILC_MASK, 4, 0);
         if self.images != 0 {
             ImageList_AddMasked(self.images, bitmap, mask);
             SendMessageW(tree, TVM_SETIMAGELIST, TVSIL_NORMAL as usize, self.images);
@@ -288,9 +306,9 @@ impl Tree {
         parent: HTREEITEM,
         node: Node,
         label: &str,
+        image: i32,
     ) -> HTREEITEM {
         let mut text = wide(label);
-        let image = i32::from(matches!(node, Node::Profile(_)));
         let item = TVITEMW {
             mask: TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE,
             pszText: text.as_mut_ptr(),
@@ -347,9 +365,9 @@ impl Tree {
         self.handles.clear();
         self.by_handle.clear();
         if !compact {
-            self.insert(tree, TVI_ROOT, Node::Recent, "최근 연결");
+            self.insert(tree, TVI_ROOT, Node::Recent, "최근 연결", 0);
         }
-        let root = self.insert(tree, TVI_ROOT, Node::All, "모든 세션");
+        let root = self.insert(tree, TVI_ROOT, Node::All, "모든 세션", 0);
         for id in &model.ordered {
             let parent_id = s(&model.folders[model.folder_by_id[id]], "parentId");
             let parent = self
@@ -362,16 +380,17 @@ impl Tree {
                 parent,
                 Node::Folder(id.clone()),
                 &model.folder_name(id),
+                if model.is_tailscale_folder(id) { 2 } else { 0 },
             );
         }
-        let unfiled = self.insert(tree, root, Node::Folder(String::new()), "미분류");
+        let unfiled = self.insert(tree, root, Node::Folder(String::new()), "미분류", 0);
         for p in &model.sessions {
             let parent = self
                 .handles
                 .get(&Node::Folder(s(p, "folderId")))
                 .copied()
                 .unwrap_or(unfiled);
-            self.insert(tree, parent, Node::Profile(s(p, "id")), &s(p, "name"));
+            self.insert(tree, parent, Node::Profile(s(p, "id")), &s(p, "name"), 1);
         }
         for (node, handle) in &self.handles {
             if !matches!(node, Node::Profile(_)) && !collapsed.contains(node) {
@@ -392,6 +411,36 @@ impl Tree {
     }
     pub(super) fn by_handle(&self, handle: HTREEITEM) -> Option<Node> {
         self.by_handle.get(&handle).cloned()
+    }
+    pub(super) unsafe fn visible_profiles(&self, tree: HWND) -> Vec<String> {
+        let mut item = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0);
+        let mut profiles = Vec::new();
+        while item != 0 {
+            if let Some(Node::Profile(id)) = self.by_handle.get(&item) {
+                profiles.push(id.clone());
+            }
+            item = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXTVISIBLE as usize, item);
+        }
+        profiles
+    }
+    pub(super) unsafe fn set_ping_icons(&self, tree: HWND, model: &Catalog) {
+        for (node, &handle) in &self.handles {
+            if let Node::Profile(id) = node {
+                let reachable = model
+                    .session(id)
+                    .and_then(|p| p["host"].as_str())
+                    .is_some_and(super::ping::reachable);
+                let image = if reachable { 3 } else { 1 };
+                let item = TVITEMW {
+                    mask: TVIF_IMAGE | TVIF_SELECTEDIMAGE,
+                    hItem: handle,
+                    iImage: image,
+                    iSelectedImage: image,
+                    ..Default::default()
+                };
+                SendMessageW(tree, TVM_SETITEMW, 0, std::ptr::from_ref(&item) as isize);
+            }
+        }
     }
     pub(super) unsafe fn select_scope(&self, tree: HWND, scope: &str) {
         let node = if scope == super::RECENT_SCOPE {

@@ -1,4 +1,12 @@
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    UI::{
+        Input::KeyboardAndMouse::VK_RETURN,
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::*,
+    },
+};
 
 use crate::library_ui::win;
 
@@ -162,7 +170,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let (needed, wide) = text_size(hwnd, message.detail, crate::fonts::ui_font());
                 let height = needed.clamp(if wide { 44 } else { 14 }, 107);
                 if wide || needed > height {
-                    win::item(
+                    let detail = win::item(
                         hwnd,
                         -1,
                         "edit",
@@ -172,6 +180,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
                         [PAD, y, CONTENT, height],
                     );
+                    if matches!(message.actions, Actions::Confirm) {
+                        SetWindowSubclass(detail, Some(confirm_enter), 0, 0);
+                    }
                 } else {
                     win::item(
                         hwnd,
@@ -210,15 +221,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let (default_id, default_label, default_x) = match message.actions {
                 Actions::Acknowledge => (IDOK, "확인", right - 68),
                 Actions::Confirm => {
-                    win::item(
+                    let cancel = win::item(
                         hwnd,
-                        IDOK,
+                        IDCANCEL,
                         "button",
-                        "확인",
+                        "취소",
                         WS_TABSTOP,
-                        [right - 144, y, 68, 20],
+                        [right - 68, y, 68, 20],
                     );
-                    (IDCANCEL, "취소", right - 68)
+                    SetWindowSubclass(cancel, Some(confirm_enter), 0, 0);
+                    (IDOK, "확인", right - 144)
                 }
                 Actions::Choose(_) => (IDCANCEL, "취소", right - 68),
             };
@@ -256,4 +268,38 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         _ => 0,
     }
+}
+
+unsafe extern "system" fn confirm_enter(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    match msg {
+        WM_GETDLGCODE
+            if lp != 0
+                && (*(lp as *const MSG)).message == WM_KEYDOWN
+                && wp == VK_RETURN as usize =>
+        {
+            return DefSubclassProc(hwnd, msg, wp, lp) | DLGC_WANTMESSAGE as isize;
+        }
+        WM_KEYDOWN if wp == VK_RETURN as usize => {
+            let dialog = GetParent(hwnd);
+            SendMessageW(
+                dialog,
+                WM_COMMAND,
+                IDOK as usize,
+                GetDlgItem(dialog, IDOK) as isize,
+            );
+            return 0;
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(confirm_enter), 0);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
 }

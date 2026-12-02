@@ -43,6 +43,7 @@ pub(crate) unsafe fn control(
         ptr::null(),
     );
     if !hwnd.is_null() {
+        crate::theme::register_button_style(hwnd, style);
         SendMessageW(hwnd, WM_SETFONT, crate::fonts::ui_font() as usize, 0);
         if ex & WS_EX_CLIENTEDGE != 0 {
             crate::theme::field(hwnd);
@@ -168,28 +169,29 @@ pub(crate) struct Roots {
     pub appdata: PathBuf,
 }
 
+pub(super) unsafe fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    let mut raw = ptr::null_mut();
+    if SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, ptr::null_mut(), &mut raw) < 0
+        || raw.is_null()
+    {
+        return None;
+    }
+    let mut n = 0;
+    while *raw.add(n) != 0 {
+        n += 1
+    }
+    let path = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, n)));
+    CoTaskMemFree(raw.cast());
+    Some(path)
+}
+
 impl Roots {
     pub(super) unsafe fn current() -> Self {
-        let known = |id: &windows_sys::core::GUID| -> Option<PathBuf> {
-            let mut raw = ptr::null_mut();
-            if SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, ptr::null_mut(), &mut raw) < 0
-                || raw.is_null()
-            {
-                return None;
-            }
-            let mut n = 0;
-            while *raw.add(n) != 0 {
-                n += 1
-            }
-            let path = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, n)));
-            CoTaskMemFree(raw.cast());
-            Some(path)
-        };
-        let home = known(&FOLDERID_Profile)
+        let home = known_folder(&FOLDERID_Profile)
             .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
             .unwrap_or_default();
-        let documents = known(&FOLDERID_Documents).unwrap_or_else(|| home.join("Documents"));
-        let appdata = known(&FOLDERID_RoamingAppData)
+        let documents = known_folder(&FOLDERID_Documents).unwrap_or_else(|| home.join("Documents"));
+        let appdata = known_folder(&FOLDERID_RoamingAppData)
             .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
             .unwrap_or_default();
         Self {

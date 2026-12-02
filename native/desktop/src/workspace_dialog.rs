@@ -103,6 +103,7 @@ unsafe fn control(
             GetLastError()
         ));
     }
+    crate::theme::register_button_style(hwnd, style);
     SendMessageW(hwnd, WM_SETFONT, crate::fonts::ui_font() as WPARAM, 1);
     if exstyle & WS_EX_CLIENTEDGE != 0 {
         crate::theme::field(hwnd);

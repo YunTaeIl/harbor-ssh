@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "harbor-desktop"
-version = "1.12.11"
+version = "1.12.15"
 dependencies = [
  "harbor-profile-store",
  "harbor-session-import",

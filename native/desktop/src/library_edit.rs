@@ -274,6 +274,7 @@ pub(super) unsafe fn folder(
     model: &Catalog,
     editing: Option<&Value>,
     current: &str,
+    grouped: &[String],
 ) -> Option<String> {
     let exclude = editing.map(|f| sval(f, "id")).filter(|s| !s.is_empty());
     let mut parents = model.choices(exclude.as_deref());
@@ -304,8 +305,10 @@ pub(super) unsafe fn folder(
         owner,
         if editing.is_some() {
             "폴더 편집"
-        } else {
+        } else if grouped.is_empty() {
             "새 폴더"
+        } else {
+            "선택한 세션을 폴더로 묶기"
         },
         fields,
         "저장",
@@ -317,7 +320,11 @@ pub(super) unsafe fn folder(
             }
             let parent = values.get(&F_PARENT).cloned().unwrap_or_default();
             let id = editing.map(|f| sval(f, "id")).filter(|s| !s.is_empty());
-            let res = store.save_folder(id.as_deref(), &name, &parent);
+            let res = if grouped.is_empty() {
+                store.save_folder(id.as_deref(), &name, &parent)
+            } else {
+                store.group_profiles(grouped, &name, &parent)
+            };
             match res {
                 Ok(s) => {
                     new_id = Some(s);

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.12.11.0" processorArchitecture="amd64" name="HarborSSH.Desktop" type="win32"/>
+  <assemblyIdentity version="1.12.15.0" processorArchitecture="amd64" name="HarborSSH.Desktop" type="win32"/>
   <description>Harbor SSH</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

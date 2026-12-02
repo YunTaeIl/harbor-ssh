@@ -36,6 +36,9 @@ pub const TERMINAL_CURSOR: COLORREF = rgb(0xdb, 0xbf, 0x8b);
 pub const TEXT_LIST: u32 = (LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32;
 pub(crate) const NEUTRAL_BUTTONS: windows_sys::core::PCWSTR =
     windows_sys::core::w!("HarborNeutralButtons");
+const PRIMARY_BUTTON: windows_sys::core::PCWSTR = windows_sys::core::w!("HarborPrimaryButton");
+pub(crate) const TAILSCALE_BUTTON_ICON: windows_sys::core::PCWSTR =
+    windows_sys::core::w!("HarborTailscaleButtonIcon");
 
 thread_local! {
     static HIGH_CONTRAST: std::cell::Cell<bool> = std::cell::Cell::new(high_contrast());
@@ -162,6 +165,13 @@ pub unsafe fn window(hwnd: HWND) {
     if !hwnd.is_null() {
         SetWindowSubclass(hwnd, Some(window_proc), 0, 0);
         title(hwnd);
+    }
+}
+
+pub(crate) unsafe fn register_button_style(hwnd: HWND, style: u32) {
+    if style & BS_TYPEMASK as u32 == BS_DEFPUSHBUTTON as u32 && class_is(hwnd, "Button") {
+        // Dialog navigation also sets BS_DEFPUSHBUTTON on focused secondary buttons.
+        SetPropW(hwnd, PRIMARY_BUTTON, 1usize as HANDLE);
     }
 }
 
@@ -456,6 +466,25 @@ unsafe extern "system" fn window_proc(
             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
         );
     }
+    if msg == WM_NOTIFY && lp != 0 {
+        let hdr = &*(lp as *const NMHDR);
+        if hdr.code == NM_CUSTOMDRAW {
+            if class_is(hdr.hwndFrom, "Button") {
+                let draw = &*(lp as *const NMCUSTOMDRAW);
+                let painted = draw.dwDrawStage == CDDS_PREPAINT
+                    && if enabled() {
+                        draw_button(draw)
+                    } else {
+                        draw_high_contrast_icon_button(draw)
+                    };
+                if painted {
+                    return CDRF_SKIPDEFAULT as LRESULT;
+                }
+            } else if enabled() && class_is(hdr.hwndFrom, "SysTreeView32") {
+                return draw_tree_selection(&mut *(lp as *mut NMTVCUSTOMDRAW));
+            }
+        }
+    }
     if enabled() {
         match msg {
             WM_ERASEBKGND => {
@@ -475,19 +504,6 @@ unsafe extern "system" fn window_proc(
                 SetTextColor(wp as HDC, fg);
                 SetBkColor(wp as HDC, bg);
                 return brush(bg) as LRESULT;
-            }
-            WM_NOTIFY if lp != 0 => {
-                let hdr = &*(lp as *const NMHDR);
-                if hdr.code == NM_CUSTOMDRAW {
-                    if class_is(hdr.hwndFrom, "Button") {
-                        let draw = &*(lp as *const NMCUSTOMDRAW);
-                        if draw.dwDrawStage == CDDS_PREPAINT && draw_button(draw) {
-                            return CDRF_SKIPDEFAULT as LRESULT;
-                        }
-                    } else if class_is(hdr.hwndFrom, "SysTreeView32") {
-                        return draw_tree_selection(&mut *(lp as *mut NMTVCUSTOMDRAW));
-                    }
-                }
             }
             _ => {}
         }
@@ -521,8 +537,11 @@ unsafe fn draw_tree_selection(draw: &mut NMTVCUSTOMDRAW) -> LRESULT {
             CDRF_DODEFAULT as LRESULT
         }
         CDDS_ITEMPREPAINT => {
-            let selected = SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_CARET as usize, 0)
-                == item.dwItemSpec as isize;
+            let selected = crate::library_ui::tree_item_selected(hwnd, item.dwItemSpec as isize)
+                .unwrap_or_else(|| {
+                    SendMessageW(hwnd, TVM_GETNEXTITEM, TVGN_CARET as usize, 0)
+                        == item.dwItemSpec as isize
+                });
             let targeted = crate::library_ui::active_drop_target(hwnd) == item.dwItemSpec as isize;
             draw.clrText = PAPER;
             draw.clrTextBk = if selected || targeted {
@@ -554,7 +573,7 @@ unsafe fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
     let focused = draw.uItemState & CDIS_FOCUS != 0
         && SendMessageW(button, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0;
     let neutral = !GetPropW(GetParent(button), NEUTRAL_BUTTONS).is_null();
-    let primary = active && kind == BS_DEFPUSHBUTTON && !neutral;
+    let primary = active && !neutral && !GetPropW(button, PRIMARY_BUTTON).is_null();
     let fg = if !active {
         DISABLED
     } else if primary {
@@ -634,6 +653,10 @@ unsafe fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
         rect.left += 4;
         rect.right -= 4;
     }
+    if !GetPropW(button, TAILSCALE_BUTTON_ICON).is_null() {
+        centered_tailscale_logo(dc, &rect, fg, if active { MUTED } else { DISABLED });
+        return true;
+    }
     let mut text = vec![0; GetWindowTextLengthW(button).max(0) as usize + 1];
     GetWindowTextW(button, text.as_mut_ptr(), text.len() as i32);
     let font = SendMessageW(button, WM_GETFONT, 0, 0) as HFONT;
@@ -646,6 +669,91 @@ unsafe fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
         if check_box { DT_LEFT } else { DT_CENTER },
     );
     true
+}
+
+unsafe fn draw_high_contrast_icon_button(draw: &NMCUSTOMDRAW) -> bool {
+    let button = draw.hdr.hwndFrom;
+    if GetPropW(button, TAILSCALE_BUTTON_ICON).is_null() {
+        return false;
+    }
+    let mut bounds = draw.rc;
+    let state = SendMessageW(button, BM_GETSTATE, 0, 0) as u32;
+    let disabled = IsWindowEnabled(button) == 0;
+    let mut style = DFCS_BUTTONPUSH;
+    if disabled {
+        style |= DFCS_INACTIVE;
+    }
+    if state & BST_PUSHED != 0 {
+        style |= DFCS_PUSHED;
+    }
+    DrawFrameControl(draw.hdc, &mut bounds, DFC_BUTTON, style);
+    let foreground = GetSysColor(if disabled {
+        COLOR_GRAYTEXT
+    } else {
+        COLOR_BTNTEXT
+    });
+    centered_tailscale_logo(draw.hdc, &bounds, foreground, GetSysColor(COLOR_GRAYTEXT));
+    if draw.uItemState & CDIS_FOCUS != 0
+        && SendMessageW(button, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0
+    {
+        InflateRect(&mut bounds, -3, -3);
+        DrawFocusRect(draw.hdc, &bounds);
+    }
+    true
+}
+
+unsafe fn centered_tailscale_logo(dc: HDC, rect: &RECT, bright: COLORREF, muted: COLORREF) {
+    draw_tailscale_logo(
+        dc,
+        (rect.left + rect.right - 13) / 2,
+        (rect.top + rect.bottom - 13) / 2,
+        bright,
+        muted,
+    );
+}
+
+pub(crate) unsafe fn draw_tailscale_logo(
+    dc: HDC,
+    left: i32,
+    top: i32,
+    bright: COLORREF,
+    muted: COLORREF,
+) {
+    let filled = CreateSolidBrush(bright);
+    let dimmed = CreateSolidBrush(muted);
+    for row in 0..3 {
+        for column in 0..3 {
+            let x = left + column * 5;
+            let y = top + row * 5;
+            let brush = if row == 1 || (row == 2 && column == 1) {
+                filled
+            } else {
+                dimmed
+            };
+            FillRect(
+                dc,
+                &RECT {
+                    left: x + 1,
+                    top: y,
+                    right: x + 2,
+                    bottom: y + 3,
+                },
+                brush,
+            );
+            FillRect(
+                dc,
+                &RECT {
+                    left: x,
+                    top: y + 1,
+                    right: x + 3,
+                    bottom: y + 2,
+                },
+                brush,
+            );
+        }
+    }
+    DeleteObject(filled);
+    DeleteObject(dimmed);
 }
 
 pub(super) unsafe fn label(

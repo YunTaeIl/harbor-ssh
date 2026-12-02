@@ -6,6 +6,10 @@ mod edit;
 mod form;
 #[path = "library_import.rs"]
 mod import;
+#[path = "library_ping.rs"]
+mod ping;
+#[path = "library_tailscale.rs"]
+mod tailscale;
 #[path = "library_tunnels.rs"]
 mod tunnel_dialog;
 #[path = "library_view.rs"]
@@ -55,10 +59,17 @@ const TREE_LABEL: i32 = 4520;
 const SEARCH_LABEL: i32 = 4521;
 const EMPTY: i32 = 4522;
 const OPEN_LIBRARY: i32 = 4523;
+const TAILSCALE_IMPORT: i32 = 4524;
+const TAILSCALE_REFRESH: i32 = 4525;
+const GROUP_SELECTED: i32 = 4526;
+const PING_ALL: i32 = 4527;
+const PING_SELECTED: i32 = 4528;
+const TAILSCALE_LABEL: windows_sys::core::PCWSTR = windows_sys::core::w!("Tailscale 가져오기");
 const RECENT_SCOPE: &str = "@recent";
 const PAD: i32 = 22;
 const DIVIDER_GAP: i32 = 26;
 const RELOAD: u32 = WM_APP + 306;
+const PING_TIMER: usize = 4527;
 pub(crate) const SESSION_ROW_HEIGHT: i32 = 54;
 const MOUSE_SHIFT: usize = 0x0004;
 const MOUSE_CONTROL: usize = 0x0008;
@@ -76,12 +87,19 @@ struct SessionDrag {
     target: Cell<HTREEITEM>,
 }
 
+#[derive(Default)]
+struct TreeSelection {
+    ids: Vec<String>,
+    anchor: Option<String>,
+}
+
 struct Panel {
     hwnd: HWND,
     parent: HWND,
     compact: bool,
     store: Arc<HarborStore>,
     roots: win::Roots,
+    tailscale_tip: Cell<HWND>,
     model: RefCell<Rc<Catalog>>,
     tree: RefCell<Tree>,
     scope: RefCell<String>,
@@ -92,7 +110,8 @@ struct Panel {
     drag: RefCell<Option<SessionDrag>>,
     list_press: Cell<Option<ListPress>>,
     tree_press: Cell<Option<(HTREEITEM, POINT)>>,
-    tree_capture: Cell<bool>,
+    tree_selection: RefCell<TreeSelection>,
+    preserve_tree_selection: Cell<bool>,
     tree_width: Cell<i32>,
     resize_tree: Cell<Option<i32>>,
 }
@@ -113,6 +132,15 @@ pub(crate) unsafe fn active_drop_target(tree: HWND) -> HTREEITEM {
             .as_ref()
             .map_or(0, |drag| drag.target.get())
     })
+}
+
+pub(crate) unsafe fn tree_item_selected(tree: HWND, item: HTREEITEM) -> Option<bool> {
+    let panel = lookup(GetParent(tree))?;
+    let Some(Node::Profile(id)) = panel.tree.try_borrow().ok()?.by_handle(item) else {
+        return None;
+    };
+    let selected = panel.tree_selection.borrow().ids.contains(&id);
+    Some(selected)
 }
 
 pub unsafe fn create(parent: HWND, store: Arc<HarborStore>) -> HWND {
@@ -180,6 +208,7 @@ unsafe fn create_panel(
         compact,
         store,
         roots,
+        tailscale_tip: Cell::new(ptr::null_mut()),
         model: RefCell::new(Rc::new(Catalog::new(Value::Null))),
         tree: Default::default(),
         scope: RefCell::new(if compact { "*" } else { RECENT_SCOPE }.into()),
@@ -190,7 +219,8 @@ unsafe fn create_panel(
         drag: Default::default(),
         list_press: Cell::new(None),
         tree_press: Cell::new(None),
-        tree_capture: Cell::new(false),
+        tree_selection: RefCell::default(),
+        preserve_tree_selection: Cell::new(false),
         tree_width: Cell::new(crate::services_preferences::library_tree_width()),
         resize_tree: Cell::new(None),
     });
@@ -198,6 +228,10 @@ unsafe fn create_panel(
     panel.controls();
     panel.reload(None);
     panel.layout();
+    if ping::running() {
+        EnableWindow(panel.ctl(PING_ALL), 0);
+        SetTimer(panel.hwnd, PING_TIMER, 70, None);
+    }
     hwnd
 }
 
@@ -330,6 +364,47 @@ impl Panel {
         SetWindowSubclass(list, Some(list_gesture), 0, 0);
         crate::theme::scrollbars(list);
         create(CREATE_MENU, "BUTTON", "보관함 작업  ▾", WS_TABSTOP, 0);
+        let tailscale = create(
+            TAILSCALE_IMPORT,
+            "BUTTON",
+            "Tailscale 가져오기",
+            WS_TABSTOP,
+            0,
+        );
+        if !tailscale.is_null() {
+            SetPropW(
+                tailscale,
+                crate::theme::TAILSCALE_BUTTON_ICON,
+                1usize as HANDLE,
+            );
+            let tip = CreateWindowExW(
+                WS_EX_TOPMOST,
+                TOOLTIPS_CLASSW,
+                ptr::null(),
+                WS_POPUP | TTS_NOPREFIX,
+                0,
+                0,
+                0,
+                0,
+                self.hwnd,
+                ptr::null_mut(),
+                GetModuleHandleW(ptr::null()),
+                ptr::null(),
+            );
+            if !tip.is_null() {
+                let info = TTTOOLINFOW {
+                    cbSize: size_of::<TTTOOLINFOW>() as u32,
+                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                    hwnd: self.hwnd,
+                    uId: tailscale as usize,
+                    lpszText: TAILSCALE_LABEL.cast_mut(),
+                    ..Default::default()
+                };
+                SendMessageW(tip, TTM_ADDTOOLW, 0, std::ptr::from_ref(&info) as isize);
+                self.tailscale_tip.set(tip);
+            }
+        }
+        create(PING_ALL, "BUTTON", "Ping", WS_TABSTOP, 0);
         create(CONNECT, "BUTTON", "연결", WS_TABSTOP, 0);
         create(EMPTY, "STATIC", "", 0x0201, 0); // SS_CENTER | SS_CENTERIMAGE
     }
@@ -352,7 +427,9 @@ impl Panel {
                 ShowWindow(self.ctl(id), SW_HIDE);
             }
             win::set_text(self.ctl(CREATE_MENU), "+");
-            MoveWindow(self.ctl(TREE_LABEL), 10, 6, (w - 55).max(1), 31, 1);
+            MoveWindow(self.ctl(TREE_LABEL), 10, 6, (w - 138).max(1), 31, 1);
+            MoveWindow(self.ctl(PING_ALL), (w - 120).max(0), 8, 45, 27, 1);
+            MoveWindow(self.ctl(TAILSCALE_IMPORT), (w - 69).max(0), 8, 27, 27, 1);
             MoveWindow(self.ctl(CREATE_MENU), (w - 36).max(0), 8, 27, 27, 1);
             MoveWindow(self.ctl(TREE), 6, 43, (w - 12).max(1), (h - 49).max(1), 1);
             return;
@@ -367,8 +444,10 @@ impl Panel {
         let place = |id, x, y, cx: i32, cy: i32| {
             MoveWindow(self.ctl(id), x, y, cx.max(1), cy.max(1), 1);
         };
-        place(TITLE, body_x, 23, (body_w - 120).max(1), 42);
+        place(TITLE, body_x, 23, (body_w - 220).max(1), 42);
         place(CREATE_MENU, w - pad - 112, 29, 112, 32);
+        place(TAILSCALE_IMPORT, w - pad - 152, 29, 32, 32);
+        place(PING_ALL, w - pad - 206, 29, 46, 32);
         let y = 78;
         place(TREE_LABEL, pad + 6, y, tree_width - 6, 28);
         place(TREE, pad, y + 38, tree_width, (h - y - 58).max(1));
@@ -431,7 +510,7 @@ impl Panel {
     }
 
     unsafe fn reload(&self, preferred: Option<&str>) {
-        if self.drag.borrow().is_some() {
+        if self.list_press.get().is_some() || self.tree_press.get().is_some() {
             self.finish_drag(None);
         }
         let saved = self.retain_selection(preferred);
@@ -450,10 +529,15 @@ impl Panel {
             *self.scope.borrow_mut() = RECENT_SCOPE.into();
         }
         self.model.replace(catalog.clone());
+        self.tree_selection
+            .borrow_mut()
+            .ids
+            .retain(|id| catalog.session(id).is_some());
         self.rebuilding.set(true);
         self.tree
             .borrow_mut()
             .rebuild(self.ctl(TREE), &catalog, &self.scope(), self.compact);
+        self.refresh_ping_icons();
         self.rebuilding.set(false);
         self.filter_to(saved);
     }
@@ -481,6 +565,74 @@ impl Panel {
 
     unsafe fn retain_selection(&self, preferred: Option<&str>) -> Vec<String> {
         preferred.map_or_else(|| self.selected(), |id| vec![id.into()])
+    }
+
+    unsafe fn action_selection(&self) -> Vec<String> {
+        let tree = self.ctl(TREE);
+        if (self.compact || GetFocus() == tree)
+            && matches!(self.tree.borrow().selected(tree), Some(Node::Profile(_)))
+        {
+            return self.tree_selection.borrow().ids.clone();
+        }
+        self.selected()
+    }
+
+    unsafe fn select_tree_profile(&self, item: HTREEITEM, id: &str, shift: bool, control: bool) {
+        let tree = self.ctl(TREE);
+        {
+            let mut selected = self.tree_selection.borrow_mut();
+            if shift {
+                let ordered = self.tree.borrow().visible_profiles(tree);
+                let target = ordered.iter().position(|entry| entry == id);
+                let anchor = selected
+                    .anchor
+                    .as_ref()
+                    .and_then(|anchor| ordered.iter().position(|entry| entry == anchor));
+                if !control {
+                    selected.ids.clear();
+                }
+                if let Some(end) = target {
+                    let start = anchor.unwrap_or(end);
+                    let already: HashSet<_> = selected.ids.iter().cloned().collect();
+                    selected.ids.extend(
+                        ordered[start.min(end)..=start.max(end)]
+                            .iter()
+                            .filter(|id| !already.contains(*id))
+                            .cloned(),
+                    );
+                }
+                if anchor.is_none() {
+                    selected.anchor = Some(id.into());
+                }
+            } else {
+                if !control {
+                    selected.ids.clear();
+                }
+                if let Some(index) = selected.ids.iter().position(|entry| entry == id) {
+                    selected.ids.remove(index);
+                } else {
+                    selected.ids.push(id.into());
+                }
+                selected.anchor = Some(id.into());
+            }
+        }
+        self.set_tree_caret(item);
+        InvalidateRect(tree, ptr::null(), 0);
+    }
+
+    unsafe fn set_tree_caret(&self, item: HTREEITEM) {
+        self.preserve_tree_selection.set(true);
+        SendMessageW(self.ctl(TREE), TVM_SELECTITEM, TVGN_CARET as usize, item);
+        self.preserve_tree_selection.set(false);
+    }
+
+    unsafe fn remember_tree_caret(&self, id: Option<&str>) {
+        if !self.preserve_tree_selection.get() {
+            let mut selected = self.tree_selection.borrow_mut();
+            selected.ids = id.into_iter().map(str::to_owned).collect();
+            selected.anchor = id.map(str::to_owned);
+        }
+        InvalidateRect(self.ctl(TREE), ptr::null(), 0);
     }
 
     unsafe fn select_row(&self, row: usize) {
@@ -678,9 +830,40 @@ impl Panel {
             self.activate(id, None);
         }
     }
+
+    unsafe fn refresh_ping_icons(&self) {
+        self.tree
+            .borrow()
+            .set_ping_icons(self.ctl(TREE), &self.model());
+        InvalidateRect(self.ctl(SESSIONS), ptr::null(), 0);
+    }
+
+    unsafe fn ping_sessions(&self, model: &Catalog, selected: Option<&[String]>) {
+        let targets = if let Some(selected) = selected {
+            selected
+                .iter()
+                .filter_map(|id| model.session(id))
+                .collect::<Vec<_>>()
+        } else {
+            model.sessions.iter().collect()
+        };
+        let hosts = targets
+            .into_iter()
+            .filter_map(|profile| profile["host"].as_str())
+            .map(ping::host_key)
+            .filter(|host| !host.is_empty())
+            .collect();
+        if ping::start(hosts) {
+            for panel in current_panels() {
+                EnableWindow(panel.ctl(PING_ALL), 0);
+                panel.refresh_ping_icons();
+                SetTimer(panel.hwnd, PING_TIMER, 70, None);
+            }
+        }
+    }
     unsafe fn action(&self, id: i32) {
         let model = self.model();
-        let ids = self.selected();
+        let ids = self.action_selection();
         let selected = (ids.len() == 1).then(|| ids[0].as_str());
         let profile = selected.and_then(|id| model.session(id));
         let owner = GetAncestor(self.hwnd, GA_ROOT);
@@ -699,6 +882,8 @@ impl Panel {
                     self.connect(id);
                 }
             }
+            PING_ALL => self.ping_sessions(&model, None),
+            PING_SELECTED => self.ping_sessions(&model, Some(&ids)),
             CREATE_MENU => {
                 let mut button = RECT::default();
                 GetWindowRect(self.ctl(CREATE_MENU), &mut button);
@@ -709,6 +894,7 @@ impl Panel {
                     },
                     0,
                     true,
+                    false,
                 );
             }
             NEW => self.edit(None),
@@ -717,31 +903,50 @@ impl Panel {
                     self.edit(Some(id))
                 }
             }
-            REMOVE => {
-                if let Some(p) = profile {
-                    if crate::message_dialog::confirm(
-                        owner,
-                        "세션 삭제",
-                        &format!(
+            REMOVE if !ids.is_empty() => {
+                let heading = profile.map_or_else(
+                    || format!("보관함에서 선택한 세션 {}개를 삭제할까요?", ids.len()),
+                    |p| {
+                        format!(
                             "보관함에서 ‘{}’ 세션을 삭제할까요?",
                             p["name"].as_str().unwrap_or("")
-                        ),
-                        "",
-                    ) {
-                        match self.store.remove_profile(p["id"].as_str().unwrap_or("")) {
-                            Ok(()) => self.after_write(None),
-                            Err(e) => self.status(&e.to_string()),
-                        }
+                        )
+                    },
+                );
+                if crate::message_dialog::confirm(owner, "세션 삭제", &heading, "") {
+                    match self.store.remove_profiles(&ids) {
+                        Ok(()) => self.after_write(None),
+                        Err(e) => crate::message_dialog::notice(owner, "세션 삭제", &e.to_string()),
                     }
                 }
             }
-            FOLDER_NEW | FOLDER_EDIT => {
+            FOLDER_NEW | FOLDER_EDIT | GROUP_SELECTED => {
                 let original = if id == FOLDER_EDIT {
                     model.folder(&dest)
                 } else {
                     None
                 };
-                if let Some(fid) = edit::folder(owner, &self.store, &model, original, &dest) {
+                let grouped = if id == GROUP_SELECTED {
+                    if ids.is_empty() {
+                        return;
+                    }
+                    ids.as_slice()
+                } else {
+                    &[]
+                };
+                let parent = if grouped.iter().any(|id| {
+                    model
+                        .session(id)
+                        .is_some_and(|p| p["folderId"].as_str().unwrap_or("") != dest)
+                }) {
+                    ""
+                } else {
+                    &dest
+                };
+                if let Some(fid) =
+                    edit::folder(owner, &self.store, &model, original, parent, grouped)
+                {
+                    self.remember_tree_caret(None);
                     self.scope.replace(fid);
                     self.after_write(None);
                 }
@@ -786,11 +991,20 @@ impl Panel {
                     ));
                 }
             }
+            TAILSCALE_IMPORT | TAILSCALE_REFRESH => {
+                if let Some(folder) =
+                    tailscale::show(owner, self.store.clone(), id == TAILSCALE_REFRESH)
+                {
+                    self.scope.replace(folder);
+                    win::set_text(self.ctl(SEARCH), "");
+                    self.after_write(None);
+                }
+            }
             _ => {}
         }
     }
 
-    unsafe fn menu(&self, point: POINT, count: usize, creation: bool) {
+    unsafe fn menu(&self, point: POINT, count: usize, creation: bool, tailscale_folder: bool) {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
@@ -808,13 +1022,20 @@ impl Panel {
                 format!("{count}개 연결")
             };
             add(CONNECT, &connect);
+            add(PING_SELECTED, "Ping");
+            separator();
             if count == 1 {
-                separator();
                 add(EDIT, "세션 편집");
-                add(REMOVE, "세션 삭제…");
             }
+            add(GROUP_SELECTED, "폴더로 묶기…");
+            add(REMOVE, "세션 삭제…");
         }
-        if creation {
+        if tailscale_folder {
+            add(TAILSCALE_REFRESH, "새로고침");
+            add(TAILSCALE_IMPORT, "불러오기…");
+            separator();
+            add(FOLDER_REMOVE, "폴더 삭제…");
+        } else if creation {
             add(NEW, "새 세션…");
             add(FOLDER_NEW, "새 폴더…");
             add(IMPORT, "세션 가져오기…");
@@ -883,6 +1104,7 @@ impl Panel {
                 y: bounds.top + 18,
             };
         }
+        let mut tailscale_folder = false;
         let count = if source == list {
             if !key {
                 if let Some(row) = self.row_at(point) {
@@ -922,20 +1144,32 @@ impl Panel {
                     .map_or(0, |hit| hit.hItem)
             };
             let node = self.tree.borrow().by_handle(item);
-            if node.is_some() {
+            if let Some(Node::Profile(id)) = &node {
+                SetFocus(tree);
+                if self.tree_selection.borrow().ids.contains(id) {
+                    self.set_tree_caret(item);
+                } else {
+                    self.select_tree_profile(item, id, false, false);
+                }
+            } else if node.is_some() {
                 SetFocus(tree);
                 SendMessageW(tree, TVM_SELECTITEM, TVGN_CARET as usize, item);
             }
-            if let Some(Node::Profile(id)) = node {
-                self.filter(Some(&id));
-                self.selected().len()
+            if let Some(Node::Folder(id)) = &node {
+                tailscale_folder = self.model().is_tailscale_folder(id);
+                if tailscale_folder {
+                    self.select_scope(id.clone(), None);
+                }
+            }
+            if matches!(node, Some(Node::Profile(_))) {
+                self.tree_selection.borrow().ids.len()
             } else {
                 0
             }
         } else {
             0
         };
-        self.menu(point, count, count == 0);
+        self.menu(point, count, count == 0, tailscale_folder);
     }
 
     unsafe fn select_scope(&self, scope: String, preferred: Option<&str>) {
@@ -1019,11 +1253,10 @@ impl Panel {
 
     unsafe fn finish_drag(&self, pt: Option<POINT>) {
         let active = self.drag.take();
-        self.tree_capture.set(false);
         self.tree_press.set(None);
         self.list_press.set(None);
         let capture = GetCapture();
-        if capture == self.hwnd || capture == self.ctl(SESSIONS) {
+        if [self.hwnd, self.ctl(SESSIONS), self.ctl(TREE)].contains(&capture) {
             ReleaseCapture();
         }
         let Some(SessionDrag {
@@ -1081,7 +1314,16 @@ impl Panel {
 
     unsafe fn draw(&self, draw: &DRAWITEMSTRUCT) {
         if let Some((name, secondary)) = self.row_labels(draw.itemID as usize) {
-            draw_session_row(draw, &name, &secondary);
+            let reachable = self
+                .session_at(draw.itemID as usize)
+                .and_then(|id| {
+                    self.model()
+                        .session(&id)
+                        .and_then(|profile| profile["host"].as_str())
+                        .map(ping::reachable)
+                })
+                .unwrap_or(false);
+            draw_session_row(draw, &name, &secondary, reachable);
         } else {
             crate::theme::row_background(draw.hDC, &draw.rcItem, false);
         }
@@ -1109,7 +1351,12 @@ unsafe fn row_bounds(dc: HDC, row: RECT, name: &[u16], secondary: &[u16]) -> REC
     }
 }
 
-unsafe fn draw_session_row(draw: &DRAWITEMSTRUCT, name: &[u16], secondary: &[u16]) {
+unsafe fn draw_session_row(
+    draw: &DRAWITEMSTRUCT,
+    name: &[u16],
+    secondary: &[u16],
+    reachable: bool,
+) {
     let chosen = draw.itemState & ODS_SELECTED != 0;
     let bounds = row_bounds(draw.hDC, draw.rcItem, name, secondary);
     let mut fg = crate::theme::row_background(draw.hDC, &draw.rcItem, false);
@@ -1126,6 +1373,9 @@ unsafe fn draw_session_row(draw: &DRAWITEMSTRUCT, name: &[u16], secondary: &[u16
         fg
     };
     draw_session_icon(draw.hDC, line.left + 13, mid, icon_color, chosen);
+    if reachable {
+        draw_ping_marker(draw.hDC, line.left + 27, mid + 6);
+    }
     let separator = RECT {
         top: line.bottom - 1,
         ..line
@@ -1163,6 +1413,21 @@ unsafe fn draw_session_row(draw: &DRAWITEMSTRUCT, name: &[u16], secondary: &[u16
             DrawFocusRect(draw.hDC, &bounds);
         }
     }
+}
+
+pub(super) unsafe fn draw_ping_marker(dc: HDC, x: i32, y: i32) {
+    let color = if crate::theme::enabled() {
+        crate::rgb(114, 223, 161)
+    } else {
+        crate::rgb(0, 109, 70)
+    };
+    let pen = CreatePen(PS_SOLID, 1, color);
+    let old_pen = SelectObject(dc, pen);
+    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Ellipse(dc, x - 2, y - 2, x + 3, y + 3);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
 }
 
 pub(crate) unsafe fn draw_session_icon(dc: HDC, x: i32, mid: i32, color: COLORREF, selected: bool) {
@@ -1312,16 +1577,18 @@ unsafe extern "system" fn tree_gesture(
     if msg == WM_NCDESTROY {
         RemoveWindowSubclass(tree, Some(tree_gesture), 0);
     }
-    if matches!(
-        msg,
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_CANCELMODE
-    ) {
-        if let Some(panel) = lookup(GetParent(tree)) {
-            if matches!(msg, WM_LBUTTONUP | WM_CANCELMODE) {
-                panel.tree_press.set(None);
-                return DefSubclassProc(tree, msg, wp, lp);
-            }
-            panel.tree_press.set(None);
+    let Some(panel) = lookup(GetParent(tree)) else {
+        return DefSubclassProc(tree, msg, wp, lp);
+    };
+    match msg {
+        WM_RBUTTONDOWN => return 0,
+        WM_RBUTTONUP => {
+            let mut point = unpack_point(lp);
+            ClientToScreen(tree, &mut point);
+            panel.context_menu(tree, point);
+            return 0;
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let mut point = unpack_point(lp);
             ClientToScreen(tree, &mut point);
             let Some(hit) = panel.tree_hit(point) else {
@@ -1330,23 +1597,93 @@ unsafe extern "system" fn tree_gesture(
             if hit.flags & (TVHT_ONITEM | TVHT_ONITEMBUTTON) == 0 {
                 return 0;
             }
-            if msg == WM_LBUTTONDBLCLK {
-                let node = panel.tree.borrow().by_handle(hit.hItem);
-                if let Some(Node::Profile(id)) = node {
+            let node = panel.tree.borrow().by_handle(hit.hItem);
+            if let Some(Node::Profile(id)) = node {
+                let shift = wp & MOUSE_SHIFT != 0;
+                let control = wp & MOUSE_CONTROL != 0;
+                if shift || control {
+                    if msg == WM_LBUTTONDOWN {
+                        SetFocus(tree);
+                        panel.select_tree_profile(hit.hItem, &id, shift, control);
+                    }
+                    return 0;
+                }
+                if msg == WM_LBUTTONDBLCLK {
                     panel.connect(id);
                     return 0;
                 }
-            } else {
+                SetFocus(tree);
                 panel.tree_press.set(Some((hit.hItem, point)));
+                if panel.tree_selection.borrow().ids.contains(&id) {
+                    panel.set_tree_caret(hit.hItem);
+                } else {
+                    panel.select_tree_profile(hit.hItem, &id, false, false);
+                }
+                SetCapture(tree);
+                return 0;
             }
         }
+        WM_MOUSEMOVE => {
+            if let Some((item, pressed)) = panel.tree_press.get() {
+                let mut point = unpack_point(lp);
+                ClientToScreen(tree, &mut point);
+                if panel.drag.borrow().is_some() {
+                    panel.update_drag(point);
+                } else if (point.x - pressed.x).abs() >= GetSystemMetrics(SM_CXDRAG)
+                    || (point.y - pressed.y).abs() >= GetSystemMetrics(SM_CYDRAG)
+                {
+                    let node = panel.tree.borrow().by_handle(item);
+                    if let Some(Node::Profile(id)) = node {
+                        let source = drag::item_rect(tree, item, true).map(|rect| Source {
+                            window: tree,
+                            bounds: RECT {
+                                left: (rect.left - 23).max(0),
+                                right: rect.right + 3,
+                                ..rect
+                            },
+                            pressed,
+                        });
+                        let ids = panel.tree_selection.borrow().ids.clone();
+                        panel.begin_drag(ids, &id, source, point);
+                    }
+                }
+                return 0;
+            }
+        }
+        WM_LBUTTONUP => {
+            if let Some((item, _)) = panel.tree_press.get() {
+                if panel.drag.borrow().is_some() {
+                    let mut point = unpack_point(lp);
+                    ClientToScreen(tree, &mut point);
+                    panel.finish_drag(Some(point));
+                } else {
+                    panel.tree_press.set(None);
+                    ReleaseCapture();
+                    let node = panel.tree.borrow().by_handle(item);
+                    if let Some(Node::Profile(id)) = node {
+                        panel.select_tree_profile(item, &id, false, false);
+                    }
+                }
+                return 0;
+            }
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE if panel.tree_press.get().is_some() => {
+            panel.finish_drag(None);
+        }
+        _ => {}
     }
     DefSubclassProc(tree, msg, wp, lp)
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCDESTROY {
-        PANELS.with(|p| p.borrow_mut().remove(&(hwnd as usize)));
+        let panel = PANELS.with(|p| p.borrow_mut().remove(&(hwnd as usize)));
+        if let Some(panel) = panel {
+            let tip = panel.tailscale_tip.get();
+            if !tip.is_null() {
+                DestroyWindow(tip);
+            }
+        }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     let Some(panel) = lookup(hwnd) else {
@@ -1354,6 +1691,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     };
     match msg {
         WM_SIZE => panel.layout(),
+        WM_TIMER if wp == PING_TIMER => {
+            let (running, changed) = ping::poll();
+            if changed || !running {
+                for panel in current_panels() {
+                    if changed {
+                        panel.refresh_ping_icons();
+                    }
+                    if !running {
+                        KillTimer(panel.hwnd, PING_TIMER);
+                        EnableWindow(panel.ctl(PING_ALL), 1);
+                    }
+                }
+            }
+        }
         WM_CONTEXTMENU => {
             let source = wp as HWND;
             if [
@@ -1393,6 +1744,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 match hdr.code {
                     TVN_SELCHANGEDW => {
                         let selected = panel.tree.borrow().selected(panel.ctl(TREE));
+                        panel.remember_tree_caret(match &selected {
+                            Some(Node::Profile(id)) => Some(id),
+                            _ => None,
+                        });
                         match selected {
                             Some(Node::Recent) => panel.select_scope(RECENT_SCOPE.into(), None),
                             Some(Node::All) => panel.select_scope("*".into(), None),
@@ -1412,41 +1767,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         if let Some(Node::Profile(id)) = selected {
                             panel.connect(id);
                             return 1;
-                        }
-                    }
-                    TVN_BEGINDRAGW => {
-                        let notification = &*(lp as *const NMTREEVIEWW);
-                        let item = notification.itemNew.hItem;
-                        let tree = hdr.hwndFrom;
-                        let node = panel.tree.borrow().by_handle(item);
-                        if let Some(Node::Profile(id)) = node {
-                            let ids = panel.selected();
-                            let mut reported = notification.ptDrag;
-                            ClientToScreen(tree, &mut reported);
-                            let pressed = panel
-                                .tree_press
-                                .take()
-                                .filter(|&(handle, _)| handle == item)
-                                .map_or(reported, |(_, point)| point);
-                            let mut point = reported;
-                            GetCursorPos(&mut point);
-                            let source = drag::item_rect(tree, item, true).map(|rect| Source {
-                                window: tree,
-                                bounds: RECT {
-                                    left: (rect.left - 23).max(0),
-                                    right: rect.right + 3,
-                                    ..rect
-                                },
-                                pressed,
-                            });
-                            panel.tree_capture.set(true);
-                            SetCapture(hwnd);
-                            let ids = if ids.contains(&id) {
-                                ids
-                            } else {
-                                vec![id.clone()]
-                            };
-                            panel.begin_drag(ids, &id, source, point);
                         }
                     }
                     _ => {}
@@ -1500,19 +1820,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_LBUTTONUP | WM_CAPTURECHANGED if panel.resize_tree.get().is_some() => {
             panel.finish_resize()
         }
-        WM_MOUSEMOVE if panel.tree_capture.get() => {
-            let mut point = unpack_point(lp);
-            ClientToScreen(hwnd, &mut point);
-            panel.update_drag(point);
-        }
-        WM_LBUTTONUP if panel.tree_capture.get() => {
-            let mut point = unpack_point(lp);
-            ClientToScreen(hwnd, &mut point);
-            panel.finish_drag(Some(point));
-        }
-        WM_CAPTURECHANGED | WM_CANCELMODE if panel.tree_capture.get() => panel.finish_drag(None),
         WM_SHOWWINDOW
-            if wp == 0 && (panel.tree_capture.get() || panel.list_press.get().is_some()) =>
+            if wp == 0
+                && (panel.tree_press.get().is_some() || panel.list_press.get().is_some()) =>
         {
             panel.finish_drag(None)
         }
@@ -1530,7 +1840,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 pub unsafe fn translate(msg: &MSG) -> bool {
-    let panels = PANELS.with(|all| all.borrow().values().cloned().collect::<Vec<_>>());
+    let panels = current_panels();
     let Some(p) = panels.into_iter().find(|p| {
         IsWindowVisible(p.hwnd) != 0 && (msg.hwnd == p.hwnd || IsChild(p.hwnd, msg.hwnd) != 0)
     }) else {
@@ -1538,7 +1848,11 @@ pub unsafe fn translate(msg: &MSG) -> bool {
     };
     if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
         let key = msg.wParam as u16;
-        if key == VK_ESCAPE && (p.list_press.get().is_some() || p.drag.borrow().is_some()) {
+        if key == VK_ESCAPE
+            && (p.list_press.get().is_some()
+                || p.tree_press.get().is_some()
+                || p.drag.borrow().is_some())
+        {
             p.finish_drag(None);
             return true;
         }
@@ -1553,10 +1867,40 @@ pub unsafe fn translate(msg: &MSG) -> bool {
             return true;
         }
         if msg.hwnd == p.ctl(TREE) {
-            let node = p.tree.borrow().selected(p.ctl(TREE));
+            let tree = p.ctl(TREE);
+            let node = p.tree.borrow().selected(tree);
+            let shift = GetKeyState(VK_SHIFT as i32) < 0;
+            let control = GetKeyState(VK_CONTROL as i32) < 0;
+            if (shift || control) && matches!(key, VK_UP | VK_DOWN) {
+                let mut item = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CARET as usize, 0);
+                let direction = if key == VK_UP {
+                    TVGN_PREVIOUSVISIBLE
+                } else {
+                    TVGN_NEXTVISIBLE
+                };
+                while item != 0 {
+                    item = SendMessageW(tree, TVM_GETNEXTITEM, direction as usize, item);
+                    let node = p.tree.borrow().by_handle(item);
+                    if let Some(Node::Profile(id)) = node {
+                        if shift {
+                            p.select_tree_profile(item, &id, true, control);
+                        } else {
+                            p.set_tree_caret(item);
+                        }
+                        SendMessageW(tree, TVM_ENSUREVISIBLE, 0, item);
+                        break;
+                    }
+                }
+                return true;
+            }
             match (key, node) {
-                (VK_RETURN, Some(Node::Profile(id))) => {
-                    p.connect(id);
+                (VK_SPACE, Some(Node::Profile(id))) if control => {
+                    let item = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CARET as usize, 0);
+                    p.select_tree_profile(item, &id, false, true);
+                    return true;
+                }
+                (VK_RETURN, Some(Node::Profile(_))) => {
+                    p.action(CONNECT);
                     return true;
                 }
                 (VK_RETURN, Some(_)) => {
@@ -1601,4 +1945,8 @@ pub unsafe fn translate(msg: &MSG) -> bool {
         }
     }
     IsDialogMessageW(p.hwnd, msg) != 0
+}
+
+fn current_panels() -> Vec<Rc<Panel>> {
+    PANELS.with(|all| all.borrow().values().cloned().collect())
 }
