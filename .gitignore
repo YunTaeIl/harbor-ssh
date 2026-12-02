@@ -1,6 +1,10 @@
 node_modules/
 dist/
 native/bin/
+native/session-import/target/
+native/profile-store/target/
+native/ssh-transport/target/
+native/desktop/target/
 .env
 .env.*
 sessions.json

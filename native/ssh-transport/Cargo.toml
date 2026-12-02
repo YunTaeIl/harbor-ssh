@@ -1,0 +1,17 @@
+[package]
+name = "harbor-ssh-transport"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+harbor-profile-store = { path = "../profile-store" }
+russh = { version = "=0.65.4", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh-sftp = "=4.0.0"
+tokio = { version = "1", features = ["rt-multi-thread","macros","sync","time","net","io-util","fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem"] }
+zeroize = "1"

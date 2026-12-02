@@ -2,6 +2,7 @@
 
 const fs = require('node:fs/promises')
 const path = require('node:path')
+const native = require('./native-import')
 
 function decode(bytes) {
   if (bytes[0]===0xff && bytes[1]===0xfe) return new TextDecoder('utf-16le').decode(bytes)
@@ -13,7 +14,16 @@ function decode(bytes) {
   }
 }
 
+function isMoba(text, single) {
+  return single || /^\s*\[Bookmarks(?:_[^\]]+)?\]\s*$/im.test(text)
+}
+
 function parse(text, filename) {
+  const single = path.extname(filename).toLowerCase() === '.moba'
+  return parseDetected(text, filename, single, isMoba(text, single), null)
+}
+
+function parseDetected(text, filename, single, moba, raw) {
   const rows = []
   let skipped = 0
   function add(name, host, port, user, group, identityFile) {
@@ -30,8 +40,12 @@ function parse(text, filename) {
     const keyFile=localKey?path.win32.normalize(identityFile):''
     rows.push({name,host,port,user,group:parts,keyFile,needsKey:!!identityFile && !keyFile})
   }
-  const single=path.extname(filename).toLowerCase()==='.moba'
-  if (single || /^\s*\[Bookmarks(?:_[^\]]+)?\]\s*$/im.test(text)) {
+  if (raw) {
+    skipped = raw.skipped
+    for (const record of raw.records) add(...record)
+    return {source:'MobaXterm',rows,skipped}
+  }
+  if (moba) {
     let bookmarks=single,group=''
     for (const line of text.split(/\r?\n/)) {
       const section=line.trim().match(/^\[([^\]]+)\]$/)
@@ -90,7 +104,28 @@ async function discover({home,documents,appData}) {
 async function preview(file) {
   const info=await fs.stat(file)
   if (!info.isFile() || info.size>64*1024*1024) throw Error('64 MiB 이하의 세션 파일을 선택하세요.')
-  return {...parse(decode(await fs.readFile(file)),file),filename:path.basename(file)}
+  const bytes=await fs.readFile(file)
+  const filename=path.basename(file)
+  let nativeResult
+  try {
+    nativeResult=await native.extract(bytes, filename)
+  } catch {
+    // Transport/protocol failure: decode once and decide whether JS fallback is allowed.
+    const decoded=decode(bytes)
+    const moba=isMoba(decoded, path.extname(file).toLowerCase() === '.moba')
+    if (moba) throw Error('세션 파일을 처리할 수 없습니다.')
+    return {...parse(decoded, file), filename}
+  }
+  if (nativeResult) {
+    if (nativeResult.error) {
+      if (nativeResult.error==='invalid-format') throw Error('지원하는 세션 형식이 아닙니다. MobaXterm 북마크 파일이나 WindTerm의 user.sessions를 선택하세요.')
+      if (nativeResult.error==='missing-sessions') throw Error('WindTerm 세션 목록을 찾을 수 없습니다.')
+    }
+    const {source,rows,skipped}=nativeResult
+    return {source,rows,skipped,filename}
+  }
+  const text=decode(bytes)
+  return {...parse(text, file), filename}
 }
 
 module.exports={discover,preview,parse}
